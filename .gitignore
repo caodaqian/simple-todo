@@ -24,3 +24,6 @@ dist-ssr
 *.sw?
 
 docs/superpowers/plans
+
+# Locally installed development skill (independent Git repository)
+/.agents/skills/utools-plugin-dev-skill/
