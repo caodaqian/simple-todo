@@ -67,8 +67,9 @@ const changeStatus = (taskId: string, status: TaskStatus): Task | null => {
 
 const bulkUpdateStatus = (taskIds: string[], status: TaskStatus): number => {
 	const previousTasks = taskService.getAll();
+	const requestedIds = new Set(taskIds);
 	const blockedParentIds = status === 'done'
-		? taskIds.filter((taskId) => taskService.getIncompleteChildTasks(taskId).length > 0)
+		? taskIds.filter((taskId) => taskService.getIncompleteChildTasks(taskId).some((child) => !requestedIds.has(child.id)))
 		: [];
 	const blockedParentIdSet = new Set(blockedParentIds);
 	const updatableTaskIds = taskIds.filter((taskId) => !blockedParentIdSet.has(taskId));

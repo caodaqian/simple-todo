@@ -69,6 +69,98 @@ function getDirectChildren(tasks, parentTaskId) {
 	return tasks.filter(function (t) { return t.parentTaskId === parentTaskId });
 }
 
+function getTaskPath(tasks, taskId) {
+	const path = [];
+	const visited = {};
+	let current = findTaskById(tasks, taskId);
+	while (current && !visited[current.id]) {
+		visited[current.id] = true;
+		path.unshift(current);
+		current = current.parentTaskId ? findTaskById(tasks, current.parentTaskId) : null;
+	}
+	return path;
+}
+
+function getDescendantIds(tasks, taskId) {
+	const ids = new Set();
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (const task of tasks) {
+			if (task.id === taskId || ids.has(task.id)) continue;
+			if (task.parentTaskId === taskId || ids.has(task.parentTaskId)) {
+				ids.add(task.id);
+				changed = true;
+			}
+		}
+	}
+	return ids;
+}
+
+function getSubtreeIds(tasks, taskId) {
+	return new Set([taskId, ...getDescendantIds(tasks, taskId)]);
+}
+
+function appendRepeatedSubtree(tasks, source, next, now) {
+	const descendants = getDescendantIds(tasks, source.id);
+	const originals = tasks.filter(function (task) { return descendants.has(task.id); });
+	const idMap = { [source.id]: next.id };
+	for (const original of originals) idMap[original.id] = generateId();
+	const shift = (getTaskDeadline(next) || now) - (getTaskDeadline(source) || now);
+	const mapOrder = function (task) {
+		return Array.isArray(task.childOrder) ? task.childOrder.map(function (id) { return idMap[id]; }).filter(Boolean) : undefined;
+	};
+	const rootOrder = mapOrder(source);
+	if (rootOrder) next.childOrder = rootOrder;
+	tasks.push(next);
+	for (const original of originals) {
+		const cloned = Object.assign({}, original, {
+			id: idMap[original.id], parentTaskId: idMap[original.parentTaskId], status: 'todo',
+			tags: (original.tags || []).slice(), subtasks: [], createdAt: now, updatedAt: now,
+		});
+		const childOrder = mapOrder(original);
+		if (childOrder) cloned.childOrder = childOrder;
+		if (original.dueDate !== undefined) cloned.dueDate = original.dueDate + shift;
+		if (original.dueStart !== undefined) cloned.dueStart = original.dueStart + shift;
+		if (original.dueEnd !== undefined) cloned.dueEnd = original.dueEnd + shift;
+		delete cloned.completedAt;
+		delete cloned.remindedAt;
+		delete cloned.snoozedUntil;
+		delete cloned.archivedAt;
+		delete cloned.repeat;
+		tasks.push(cloned);
+	}
+}
+
+function promoteAncestors(tasks, task) {
+	const reopened = [];
+	const visited = { [task.id]: true };
+	let parentId = task.parentTaskId;
+	while (parentId && !visited[parentId]) {
+		visited[parentId] = true;
+		const parent = findTaskById(tasks, parentId);
+		if (!parent) break;
+		if (parent.status === 'done' || (parent.status === 'todo' && task.status === 'doing')) {
+			if (parent.status === 'done') reopened.push(parent.id);
+			parent.status = 'doing';
+			parent.updatedAt = Date.now();
+			delete parent.completedAt;
+		}
+		parentId = parent.parentTaskId;
+	}
+	return reopened;
+}
+
+function assertRepeatCompatible(tasks, task) {
+	if (!task.repeat) return;
+	const ancestors = task.parentTaskId ? getTaskPath(tasks, task.parentTaskId) : [];
+	const descendants = getDescendantIds(tasks, task.id);
+	if (ancestors.some(function (ancestor) { return !!ancestor.repeat; })
+		|| tasks.some(function (candidate) { return descendants.has(candidate.id) && !!candidate.repeat; })) {
+		throw new Error('同一路径上的父子任务不能同时设置重复规则');
+	}
+}
+
 function assertValidParentTask(tasks, parentTaskId, selfTaskId) {
 	if (parentTaskId === undefined || parentTaskId === null) return undefined;
 	if (typeof parentTaskId !== 'string' || !parentTaskId.trim()) {
@@ -89,6 +181,18 @@ function assertValidParentTask(tasks, parentTaskId, selfTaskId) {
 			current = findTaskById(tasks, current.parentTaskId);
 		}
 	}
+	const parentPath = getTaskPath(tasks, parentTaskId);
+	if (parentPath[0] && parentPath[0].parentTaskId) throw new Error('父任务层级待整理，不能继续新增下级任务');
+	const parentLevel = parentPath.length;
+	let subtreeHeight = 1;
+	if (selfTaskId) {
+		for (const id of getDescendantIds(tasks, selfTaskId)) {
+			const path = getTaskPath(tasks, id);
+			const index = path.findIndex(function (task) { return task.id === selfTaskId; });
+			if (index >= 0) subtreeHeight = Math.max(subtreeHeight, path.length - index);
+		}
+	}
+	if (parentLevel + subtreeHeight > 3) throw new Error('最多三级任务，不能继续嵌套');
 	return parentTaskId;
 }
 
@@ -262,13 +366,14 @@ function createTaskHandler(dbStorage, params) {
 	const repeat = normalizeRepeatRule(params.repeat);
 	const tasks = readTasksFromDb(dbStorage);
 	const parentTaskId = assertValidParentTask(tasks, params.parent_task_id);
+	const parent = parentTaskId ? findTaskById(tasks, parentTaskId) : null;
 	const task = {
 		id: generateId(),
 		title: title.trim(),
 		status: 'todo',
-		priority: isTaskPriority(params.priority) ? params.priority : 'medium',
-		tags: Array.isArray(params.tags) ? params.tags : [],
-		group: typeof params.group === 'string' ? params.group.trim() : '',
+		priority: isTaskPriority(params.priority) ? params.priority : (parent && parent.priority) || 'medium',
+		tags: Array.isArray(params.tags) ? params.tags : (parent && Array.isArray(parent.tags) ? parent.tags.slice() : []),
+		group: typeof params.group === 'string' ? params.group.trim() : (parent && parent.group) || '',
 		description: typeof params.description === 'string' ? params.description : '',
 		subtasks: [],
 		visible: true,
@@ -282,11 +387,14 @@ function createTaskHandler(dbStorage, params) {
 	if (parentTaskId !== undefined) task.parentTaskId = parentTaskId;
 	if (reminderOffset !== undefined) task.reminderOffset = reminderOffset;
 	if (repeat !== undefined) task.repeat = repeat;
+	assertRepeatCompatible(tasks, task);
 
 	tasks.push(task);
+	const reopened = task.parentTaskId ? promoteAncestors(tasks, task) : [];
 	writeTasksToDb(dbStorage, tasks);
 
-	return { id: task.id, title: task.title, status: task.status, parent_task_id: task.parentTaskId };
+	return Object.assign({ id: task.id, title: task.title, status: task.status, parent_task_id: task.parentTaskId },
+		reopened.length ? { reopened_ancestor_ids: reopened } : {});
 }
 
 function listTasksHandler(dbStorage, params) {
@@ -330,6 +438,10 @@ function completeTaskHandler(dbStorage, params) {
 	if (!task) {
 		throw new Error('未找到任务: ' + taskId);
 	}
+	if ([...getDescendantIds(tasks, taskId)].some(function (id) {
+		const descendant = findTaskById(tasks, id);
+		return descendant && descendant.status !== 'done';
+	})) throw new Error('仍有未完成子任务，不能完成任务');
 
 	const now = Date.now();
 	const previousStatus = task.status;
@@ -342,7 +454,7 @@ function completeTaskHandler(dbStorage, params) {
 		const next = buildNextInstancePure(task);
 		// 更新原任务 generatedCount
 		task.repeat = next.repeat;
-		tasks.push(next);
+		appendRepeatedSubtree(tasks, task, next, now);
 	}
 
 	writeTasksToDb(dbStorage, tasks);
@@ -364,12 +476,17 @@ function updateTaskHandler(dbStorage, params) {
 	}
 
 	const previousStatus = task.status;
+	const previousParentTaskId = task.parentTaskId;
 	if (params.title !== undefined) {
 		if (typeof params.title !== 'string' || !params.title.trim()) throw new Error('任务标题不能为空');
 		task.title = params.title.trim();
 	}
 	if (params.status !== undefined) {
 		if (!isTaskStatus(params.status)) throw new Error('任务状态无效');
+		if (params.status === 'done' && [...getDescendantIds(tasks, task.id)].some(function (id) {
+			const descendant = findTaskById(tasks, id);
+			return descendant && descendant.status !== 'done';
+		})) throw new Error('仍有未完成子任务，不能完成任务');
 		task.status = params.status;
 	}
 	if (params.priority !== undefined) {
@@ -387,7 +504,15 @@ function updateTaskHandler(dbStorage, params) {
 		task.group = params.group.trim();
 	}
 	if (params.description !== undefined) task.description = params.description;
-	if (hasOwn(params, 'parent_task_id')) {
+	if (params.detach_from_parent !== undefined && typeof params.detach_from_parent !== 'boolean') {
+		throw new Error('detach_from_parent 必须是布尔值');
+	}
+	if (params.detach_from_parent === true && hasOwn(params, 'parent_task_id')) {
+		throw new Error('不能同时设置 parent_task_id 与 detach_from_parent');
+	}
+	if (params.detach_from_parent === true) {
+		delete task.parentTaskId;
+	} else if (hasOwn(params, 'parent_task_id')) {
 		const parentTaskId = assertValidParentTask(tasks, params.parent_task_id, task.id);
 		if (parentTaskId === undefined) delete task.parentTaskId;
 		else task.parentTaskId = parentTaskId;
@@ -414,10 +539,18 @@ function updateTaskHandler(dbStorage, params) {
 			task.repeat = rule;
 		}
 	}
+	if (task.repeat && (hasOwn(params, 'repeat') || hasOwn(params, 'parent_task_id'))) assertRepeatCompatible(tasks, task);
 	if (hasOwn(params, 'archived')) {
 		if (params.archived === true) task.archivedAt = Date.now();
 		else if (params.archived === false || params.archived === null) delete task.archivedAt;
 		else throw new Error('archived 必须是布尔值或 null');
+		for (const id of getDescendantIds(tasks, task.id)) {
+			const child = findTaskById(tasks, id);
+			if (!child) continue;
+			if (params.archived === true) child.archivedAt = task.archivedAt;
+			else delete child.archivedAt;
+			child.updatedAt = Date.now();
+		}
 	}
 
 	const now = Date.now();
@@ -427,11 +560,14 @@ function updateTaskHandler(dbStorage, params) {
 	if (previousStatus !== 'done' && task.status === 'done' && task.repeat && shouldSpawnNextPure(task)) {
 		const next = buildNextInstancePure(task);
 		task.repeat = next.repeat;
-		tasks.push(next);
+		appendRepeatedSubtree(tasks, task, next, now);
 	}
+	const reopened = task.status !== 'done' && (task.status !== previousStatus || task.parentTaskId !== previousParentTaskId)
+		? promoteAncestors(tasks, task) : [];
 	writeTasksToDb(dbStorage, tasks);
 
-	return { id: task.id, title: task.title, status: task.status, parent_task_id: task.parentTaskId };
+	return Object.assign({ id: task.id, title: task.title, status: task.status, parent_task_id: task.parentTaskId },
+		reopened.length ? { reopened_ancestor_ids: reopened } : {});
 }
 
 function deleteTaskHandler(dbStorage, params) {
@@ -446,7 +582,8 @@ function deleteTaskHandler(dbStorage, params) {
 		throw new Error('未找到任务: ' + taskId);
 	}
 
-	const next = tasks.filter(function (t) { return t.id !== taskId && t.parentTaskId !== taskId });
+	const deletedIds = getSubtreeIds(tasks, taskId);
+	const next = tasks.filter(function (t) { return !deletedIds.has(t.id); });
 	writeTasksToDb(dbStorage, next);
 
 	return { deleted: true };
@@ -463,6 +600,7 @@ function addSubtaskHandler(dbStorage, params) {
 	const tasks = readTasksFromDb(dbStorage);
 	const task = findTaskById(tasks, taskId);
 	if (!task) throw new Error('未找到任务: ' + taskId);
+	assertValidParentTask(tasks, task.id);
 
 	const now = Date.now();
 	const subtask = {
@@ -480,10 +618,12 @@ function addSubtaskHandler(dbStorage, params) {
 		updatedAt: now,
 	};
 	tasks.push(subtask);
+	const reopened = promoteAncestors(tasks, subtask);
 	task.updatedAt = now;
 	writeTasksToDb(dbStorage, tasks);
 
-	return { task_id: task.id, subtask_id: subtask.id, title: subtask.title, completed: false, status: subtask.status, priority: subtask.priority, parent_task_id: task.id };
+	return Object.assign({ task_id: task.id, subtask_id: subtask.id, title: subtask.title, completed: false, status: subtask.status, priority: subtask.priority, parent_task_id: task.id },
+		reopened.length ? { reopened_ancestor_ids: reopened } : {});
 }
 
 function updateSubtaskHandler(dbStorage, params) {
@@ -516,6 +656,12 @@ function updateSubtaskHandler(dbStorage, params) {
 	if (!subtask) throw new Error('未找到子任务: ' + subtaskId);
 
 	const previousStatus = subtask.status;
+	if ((hasCompleted && Boolean(params.completed)) || (hasStatus && params.status === 'done')) {
+		if ([...getDescendantIds(tasks, subtask.id)].some(function (id) {
+			const child = findTaskById(tasks, id);
+			return child && child.status !== 'done';
+		})) throw new Error('仍有未完成子任务，不能完成任务');
+	}
 	if (hasCompleted) subtask.status = Boolean(params.completed) ? 'done' : 'todo';
 	if (hasStatus) subtask.status = params.status;
 	if (hasTitle) subtask.title = params.title.trim();
@@ -533,6 +679,7 @@ function updateSubtaskHandler(dbStorage, params) {
 	if (previousStatus !== 'done' && subtask.status === 'done') subtask.completedAt = now;
 	if (previousStatus === 'done' && subtask.status !== 'done') delete subtask.completedAt;
 	task.updatedAt = subtask.updatedAt;
+	if (subtask.status !== 'done' && subtask.status !== previousStatus) promoteAncestors(tasks, subtask);
 	writeTasksToDb(dbStorage, tasks);
 
 	return { task_id: task.id, subtask_id: subtask.id, completed: subtask.status === 'done', status: subtask.status, priority: subtask.priority, title: subtask.title, parent_task_id: task.id };
@@ -547,8 +694,12 @@ function deleteSubtaskHandler(dbStorage, params) {
 	const tasks = readTasksFromDb(dbStorage);
 	const task = findTaskById(tasks, taskId);
 	if (!task) throw new Error('未找到任务: ' + taskId);
+	if (!tasks.some(function (candidate) { return candidate.id === subtaskId && candidate.parentTaskId === taskId; })) {
+		throw new Error('未找到子任务: ' + subtaskId);
+	}
 	const before = tasks.length;
-	const next = tasks.filter(function (t) { return !(t.id === subtaskId && t.parentTaskId === taskId) });
+	const deletedIds = getSubtreeIds(tasks, subtaskId);
+	const next = tasks.filter(function (t) { return !deletedIds.has(t.id); });
 	if (next.length === before) throw new Error('未找到子任务: ' + subtaskId);
 	task.updatedAt = Date.now();
 	writeTasksToDb(dbStorage, next);
@@ -658,7 +809,11 @@ function searchTasksHandler(dbStorage, params) {
 	});
 
 	const result = sliced.map(function (task) {
-		return toTaskListOutput(task, childTasksByParentId[task.id] || []);
+		const path = getTaskPath(allTasks, task.id).map(function (item) { return { id: item.id, title: item.title }; });
+		return Object.assign(toTaskListOutput(task, childTasksByParentId[task.id] || []), {
+			level: path.length,
+			path: path,
+		});
 	});
 
 	return { tasks: result, total: total, limit: limit, offset: offset };
@@ -806,8 +961,15 @@ function getTaskHandler(dbStorage, params) {
 	const tasks = readTasksFromDb(dbStorage);
 	const task = findTaskById(tasks, taskId);
 	if (!task) throw new Error('未找到任务: ' + taskId);
+	const path = getTaskPath(tasks, taskId).map(function (item) { return { id: item.id, title: item.title }; });
+	const children = getDirectChildren(tasks, task.id);
 	return {
 		id: task.id,
+		level: path.length,
+		path: path,
+		child_count: children.length,
+		child_completed: children.filter(function (child) { return child.status === 'done'; }).length,
+		has_children: children.length > 0,
 		parent_task_id: task.parentTaskId,
 		title: task.title,
 		status: task.status,
@@ -819,7 +981,7 @@ function getTaskHandler(dbStorage, params) {
 		tags: task.tags || [],
 		group: task.group || '',
 		description: task.description || '',
-		children: getDirectChildren(tasks, task.id).map(toChildOutput),
+		children: children.map(toChildOutput),
 		archived: task.archivedAt !== undefined,
 		reminder_offset: task.reminderOffset,
 		repeat: task.repeat,
@@ -900,13 +1062,23 @@ function bulkUpdateHandler(dbStorage, params) {
 	const tasks = readTasksFromDb(dbStorage);
 	const byId = {};
 	tasks.forEach(function (t) { byId[t.id] = t });
+	const requestedIds = new Set(ids);
 	const notFound = [];
+	const blocked = [];
+	const reopenedAncestorIds = new Set();
 	let updated = 0;
 	const now = Date.now();
 	ids.forEach(function (id) {
 		const task = byId[id];
 		if (!task) {
 			notFound.push(id);
+			return;
+		}
+		if (p.status === 'done' && [...getDescendantIds(tasks, id)].some(function (childId) {
+			const child = byId[childId];
+			return child && child.status !== 'done' && !requestedIds.has(childId);
+		})) {
+			blocked.push(id);
 			return;
 		}
 		const previousStatus = task.status;
@@ -921,12 +1093,30 @@ function bulkUpdateHandler(dbStorage, params) {
 		if (previousStatus !== 'done' && task.status === 'done' && task.repeat && shouldSpawnNextPure(task)) {
 			const next = buildNextInstancePure(task, now);
 			task.repeat = next.repeat;
-			tasks.push(next);
+			appendRepeatedSubtree(tasks, task, next, now);
+		}
+		if (p.status !== undefined && p.status !== 'done' && previousStatus !== p.status) {
+			for (const ancestorId of promoteAncestors(tasks, task)) reopenedAncestorIds.add(ancestorId);
 		}
 		updated++;
 	});
+	if (p.archived !== undefined) {
+		const affected = new Set();
+		for (const id of ids) {
+			if (!byId[id]) continue;
+			for (const descendantId of getSubtreeIds(tasks, id)) affected.add(descendantId);
+		}
+		for (const task of tasks) {
+			if (!affected.has(task.id)) continue;
+			if (p.archived) task.archivedAt = now;
+			else delete task.archivedAt;
+			task.updatedAt = now;
+		}
+	}
 	if (updated > 0) writeTasksToDb(dbStorage, tasks);
-	return { updated: updated, not_found: notFound };
+	return Object.assign({ updated: updated, not_found: notFound },
+		blocked.length ? { blocked: blocked } : {},
+		reopenedAncestorIds.size ? { reopened_ancestor_ids: [...reopenedAncestorIds] } : {});
 }
 
 // ── Notify (injected showNotification, respects settings) ─────────────
@@ -1095,8 +1285,9 @@ function generateTemplateId() {
 	return 'tpl-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
 }
 
-function normalizeTemplateChildTasks(value, defaults) {
+function normalizeTemplateChildTasks(value, defaults, depth) {
 	if (!Array.isArray(value)) return null;
+	depth = depth || 2;
 	return value.map(function (child) {
 		if (!child || typeof child !== 'object' || Array.isArray(child) || typeof child.title !== 'string' || !child.title.trim()) {
 			throw new Error('child_tasks 必须是包含非空 title 的对象数组');
@@ -1107,13 +1298,16 @@ function normalizeTemplateChildTasks(value, defaults) {
 		}
 		if (child.group !== undefined && typeof child.group !== 'string') throw new Error('child_tasks.group 必须为字符串');
 		if (child.description !== undefined && typeof child.description !== 'string') throw new Error('child_tasks.description 必须为字符串');
-		return {
+		if (child.children !== undefined && (depth >= 3 || !Array.isArray(child.children))) throw new Error('模板最多三级任务');
+		const normalized = {
 			title: child.title.trim(),
 			priority: child.priority === undefined ? defaults.priority : child.priority,
 			tags: child.tags === undefined ? defaults.tags.slice() : child.tags.slice(),
 			group: child.group === undefined ? defaults.group : child.group.trim(),
 			description: child.description === undefined ? '' : child.description,
 		};
+		if (child.children !== undefined) normalized.children = normalizeTemplateChildTasks(child.children, normalized, depth + 1);
+		return normalized;
 	});
 }
 
@@ -1297,11 +1491,19 @@ function applyTemplateHandler(dbStorage, params) {
 		}) : (tpl.subtasks || []).map(function (subtask) { return { title: subtask.title, priority: task.priority, tags: task.tags, group: task.group, description: '' }; })));
 	childTasks.forEach(function (child) {
 		if (!child || typeof child.title !== 'string' || !child.title.trim()) return;
-		tasks.push({
+		const second = {
 			id: generateId(), title: child.title.trim(), status: 'todo', priority: isTaskPriority(child.priority) ? child.priority : task.priority,
 			tags: Array.isArray(child.tags) ? child.tags.slice() : task.tags.slice(), group: typeof child.group === 'string' ? child.group : task.group, description: typeof child.description === 'string' ? child.description : '', subtasks: [], parentTaskId: task.id,
 			createdAt: now, updatedAt: now,
-		});
+		};
+		tasks.push(second);
+		for (const grandchild of child.children || []) {
+			tasks.push({
+				id: generateId(), title: grandchild.title, status: 'todo', priority: grandchild.priority,
+				tags: grandchild.tags.slice(), group: grandchild.group, description: grandchild.description,
+				subtasks: [], parentTaskId: second.id, createdAt: now, updatedAt: now,
+			});
+		}
 	});
 	writeTasksToDb(dbStorage, tasks);
 

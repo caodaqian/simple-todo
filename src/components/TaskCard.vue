@@ -3,6 +3,8 @@
 import type { Task, TaskPriority, TaskStatus } from '../types/task';
 import { getTaskEnd, getTaskStart } from '../types/task';
 import AppIcon from './AppIcon.vue';
+import SubtaskOrderControl from './SubtaskOrderControl.vue';
+import { getTaskPath } from '../services/taskHierarchy';
 
   type TaskCardVariant = 'row' | 'panel' | 'tile' | 'day';
   type PriorityDisplay = 'dot' | 'stripe' | 'none';
@@ -21,6 +23,9 @@ import AppIcon from './AppIcon.vue';
       clickable?: boolean;
       depth?: number;
       parentTitle?: string | undefined;
+      orderTasks?: Task[];
+      orderVisible?: Task[];
+      orderScope?: string;
     }>(),
     {
       variant: 'row',
@@ -38,6 +43,8 @@ import AppIcon from './AppIcon.vue';
     (e: 'click', task: Task): void;
     (e: 'toggle-status', task: Task): void;
     (e: 'toggle-select', task: Task): void;
+    (e: 'reordered'): void;
+    (e: 'open-ancestor', task: Task): void;
   }>();
 
   defineSlots<{
@@ -109,12 +116,14 @@ import AppIcon from './AppIcon.vue';
   }
 
   function subtaskProgress(task: Task): string {
-    const done = task.subtasks.filter((s) => s.completed).length;
-    return `${done}/${task.subtasks.length}`;
+	const children = props.orderTasks?.filter((child) => child.parentTaskId === task.id);
+	return children
+		? `${children.filter((child) => child.status === 'done').length}/${children.length}`
+		: `${task.subtasks.filter((child) => child.completed).length}/${task.subtasks.length}`;
   }
 
   function subtaskCount(task: Task): number {
-    return task.subtasks.length;
+	return props.orderTasks?.filter((child) => child.parentTaskId === task.id).length ?? task.subtasks.length;
   }
 
   const visibleTags = computed<string[]>(() =>
@@ -126,6 +135,15 @@ import AppIcon from './AppIcon.vue';
 
   const isDone = computed(() => props.task.status === 'done');
   const isChildTask = computed(() => props.depth > 0 || !!props.parentTitle || !!props.task.parentTaskId);
+  const taskPath = computed(() => props.orderTasks ? getTaskPath(props.task.id, props.orderTasks) : []);
+  const ancestorTasks = computed(() => taskPath.value.slice(0, -1));
+  const hasHierarchyIssue = computed(() => !!props.orderTasks
+    && (taskPath.value.length > 3 || !!taskPath.value[0]?.parentTaskId));
+  const parentPath = computed(() => {
+	return ancestorTasks.value.length > 0
+		? ancestorTasks.value.map((task) => task.title).join(' › ')
+		: (props.parentTitle ?? (props.task.parentTaskId ? '原父任务已不存在' : ''));
+  });
   const overdue = computed(() => isOverdue(props.task));
   const dueLabel = computed(() => formatDueLabel(props.task));
   const descriptionPreview = computed(() => props.task.description.trim().replace(/\s+/g, ' '));
@@ -139,7 +157,7 @@ import AppIcon from './AppIcon.vue';
 </script>
 
 <template>
-  <div class="task-card" :style="cardStyle" :class="[
+  <div class="task-card" data-subtask-row :data-task-id="task.id" :style="cardStyle" :class="[
     `task-card--${variant}`,
     {
       'task-card--done': isDone,
@@ -147,6 +165,8 @@ import AppIcon from './AppIcon.vue';
       'task-card--child': isChildTask,
     },
   ]" @click="handleBodyClick">
+    <SubtaskOrderControl v-if="task.parentTaskId && orderTasks && orderVisible" :task="task" :tasks="orderTasks"
+      :visible="orderVisible" :scope="orderScope ?? ''" :disabled="!!selectable" @reordered="emit('reordered')" />
     <!-- ============ ROW ============ -->
     <template v-if="variant === 'row'">
       <span v-if="isChildTask" class="task-card__child-connector" aria-hidden="true">
@@ -170,7 +190,8 @@ import AppIcon from './AppIcon.vue';
         </div>
         <div class="task-card__meta-row">
           <span v-if="isChildTask" class="task-card__child-label">子任务</span>
-          <span v-if="parentTitle" class="task-card__parent-context">属于：{{ parentTitle }}</span>
+          <span v-if="parentPath" class="task-card__parent-context">属于：<template v-for="(ancestor, index) in ancestorTasks" :key="ancestor.id"><span v-if="index > 0"> › </span><button type="button" class="task-card__parent-link" @click.stop="emit('open-ancestor', ancestor)">{{ ancestor.title }}</button></template><span v-if="ancestorTasks.length === 0">{{ parentPath }}</span></span>
+          <span v-if="hasHierarchyIssue" class="task-card__hierarchy-issue">层级待整理</span>
           <span v-if="task.group" class="chip chip--group">{{ task.group }}</span>
           <span v-for="tag in visibleTags" :key="tag" class="tag-chip">{{ tag }}</span>
           <span v-if="hiddenTagCount > 0" class="task-card__tag-overflow">
@@ -214,7 +235,8 @@ import AppIcon from './AppIcon.vue';
 
         <div class="task-card__footer-row">
           <span v-if="isChildTask" class="task-card__child-label">子任务</span>
-          <span v-if="parentTitle" class="task-card__parent-context">属于：{{ parentTitle }}</span>
+          <span v-if="parentPath" class="task-card__parent-context">属于：<template v-for="(ancestor, index) in ancestorTasks" :key="ancestor.id"><span v-if="index > 0"> › </span><button type="button" class="task-card__parent-link" @click.stop="emit('open-ancestor', ancestor)">{{ ancestor.title }}</button></template><span v-if="ancestorTasks.length === 0">{{ parentPath }}</span></span>
+          <span v-if="hasHierarchyIssue" class="task-card__hierarchy-issue">层级待整理</span>
           <span v-if="task.group" class="chip chip--group">{{ task.group }}</span>
           <span v-if="dueLabel" class="task-card__due" :class="{ overdue }">
             <AppIcon name="calendarClock" :size="12" />
@@ -239,7 +261,8 @@ import AppIcon from './AppIcon.vue';
         </div>
         <div class="task-card__meta-row">
           <span v-if="isChildTask" class="task-card__child-label">子任务</span>
-          <span v-if="parentTitle" class="task-card__parent-context">属于：{{ parentTitle }}</span>
+          <span v-if="parentPath" class="task-card__parent-context">属于：<template v-for="(ancestor, index) in ancestorTasks" :key="ancestor.id"><span v-if="index > 0"> › </span><button type="button" class="task-card__parent-link" @click.stop="emit('open-ancestor', ancestor)">{{ ancestor.title }}</button></template><span v-if="ancestorTasks.length === 0">{{ parentPath }}</span></span>
+          <span v-if="hasHierarchyIssue" class="task-card__hierarchy-issue">层级待整理</span>
           <span v-if="dueLabel" class="task-card__due" :class="{ overdue }">
             <AppIcon name="calendarClock" :size="12" />
             {{ dueLabel }}
@@ -262,7 +285,8 @@ import AppIcon from './AppIcon.vue';
         aria-hidden="true" />
       <span class="task-card__title">{{ task.title }}</span>
       <span v-if="isChildTask" class="task-card__child-label">子任务</span>
-      <span v-if="parentTitle" class="task-card__parent-context">属于：{{ parentTitle }}</span>
+      <span v-if="parentPath" class="task-card__parent-context">属于：<template v-for="(ancestor, index) in ancestorTasks" :key="ancestor.id"><span v-if="index > 0"> › </span><button type="button" class="task-card__parent-link" @click.stop="emit('open-ancestor', ancestor)">{{ ancestor.title }}</button></template><span v-if="ancestorTasks.length === 0">{{ parentPath }}</span></span>
+      <span v-if="hasHierarchyIssue" class="task-card__hierarchy-issue">层级待整理</span>
       <span v-for="tag in visibleTags" :key="tag" class="tag-chip">{{ tag }}</span>
       <span v-if="hiddenTagCount > 0" class="task-card__tag-overflow">
         +{{ hiddenTagCount }}
@@ -507,6 +531,25 @@ import AppIcon from './AppIcon.vue';
     color: var(--color-accent);
     font-size: var(--text-xs);
     font-weight: 600;
+  }
+
+  .task-card__parent-link {
+    border: 0;
+    padding: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .task-card__parent-link:hover,
+  .task-card__parent-link:focus-visible { color: var(--color-accent); text-decoration: underline; }
+
+  .task-card__hierarchy-issue {
+    padding: 1px 6px;
+    border: 1px solid var(--color-priority-high);
+    border-radius: var(--radius-full);
+    color: var(--color-priority-high);
+    font-size: var(--text-xs);
   }
 
   .task-card__tag-overflow {

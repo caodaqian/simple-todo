@@ -155,6 +155,11 @@ describe('toolHandlers – pure logic', () => {
 	});
 
 	describe('readTasksFromDb / writeTasksToDb', () => {
+		it('preserves renderer child order metadata during tool updates', () => {
+			seedTask(db, { id: 'parent', childOrder: ['b', 'a'] });
+			updateTaskHandler(db, { task_id: 'parent', description: '工具修改' });
+			expect(db.snapshot()).toEqual([expect.objectContaining({ id: 'parent', childOrder: ['b', 'a'] })]);
+		});
 		it('returns empty array when storage empty', () => {
 			expect(readTasksFromDb(db)).toEqual([]);
 		});
@@ -1426,6 +1431,184 @@ describe('toolHandlers – pure logic', () => {
 			expect((next.repeat as Record<string, unknown>).generatedCount).toBe(1);
 			expect(next.id).not.toBe('p');
 		});
+	});
+});
+
+describe('MCP three-level task hierarchy', () => {
+	let db: ReturnType<typeof createDb>;
+	beforeEach(() => { db = createDb(); });
+
+	it('creates a third-level task and rejects a fourth-level task', () => {
+		seedTask(db, { id: 'root' });
+		seedTask(db, { id: 'second', parentTaskId: 'root' });
+		seedTask(db, { id: 'third', parentTaskId: 'second' });
+		expect((createTaskHandler(db, { title: '合法', parent_task_id: 'second' }) as { parent_task_id: string }).parent_task_id).toBe('second');
+		expect(() => createTaskHandler(db, { title: '非法', parent_task_id: 'third' })).toThrow('最多三级');
+		expect((db.snapshot() as Array<{ title: string }>).some((task) => task.title === '非法')).toBe(false);
+	});
+
+	it('rejects moving a subtree when its deepest task would become fourth-level', () => {
+		seedTask(db, { id: 'root' });
+		seedTask(db, { id: 'second', parentTaskId: 'root' });
+		seedTask(db, { id: 'third', parentTaskId: 'second' });
+		seedTask(db, { id: 'other' });
+		seedTask(db, { id: 'other-child', parentTaskId: 'other' });
+		expect(() => updateTaskHandler(db, { task_id: 'second', parent_task_id: 'other-child' })).toThrow('最多三级');
+		expect((db.snapshot() as Array<{ id: string; parentTaskId?: string }>).find((task) => task.id === 'second')?.parentTaskId).toBe('root');
+	});
+
+	it('blocks completion and recursively deletes a task with active grandchildren', () => {
+		seedTask(db, { id: 'root', status: 'doing' });
+		seedTask(db, { id: 'second', parentTaskId: 'root', status: 'done' });
+		seedTask(db, { id: 'third', parentTaskId: 'second', status: 'todo' });
+		expect(() => updateTaskHandler(db, { task_id: 'root', status: 'done' })).toThrow('未完成子任务');
+		deleteTaskHandler(db, { task_id: 'root' });
+		expect(db.snapshot()).toEqual([]);
+	});
+
+	it('returns the complete ancestry for a third-level task', () => {
+		seedTask(db, { id: 'root', title: '发布网站' });
+		seedTask(db, { id: 'second', title: '准备内容', parentTaskId: 'root' });
+		seedTask(db, { id: 'third', title: '校对文案', parentTaskId: 'second' });
+		expect(getTaskHandler(db, { task_id: 'third' })).toMatchObject({
+			level: 3,
+			path: [
+				{ id: 'root', title: '发布网站' },
+				{ id: 'second', title: '准备内容' },
+				{ id: 'third', title: '校对文案' },
+			],
+		});
+	});
+
+	it('promotes all ancestors when a third-level task starts', () => {
+		seedTask(db, { id: 'root', status: 'todo' });
+		seedTask(db, { id: 'second', parentTaskId: 'root', status: 'todo' });
+		seedTask(db, { id: 'third', parentTaskId: 'second', status: 'todo' });
+		updateTaskHandler(db, { task_id: 'third', status: 'doing' });
+		const tasks = db.snapshot() as Array<{ id: string; status: string }>;
+		expect(tasks.find((task) => task.id === 'second')?.status).toBe('doing');
+		expect(tasks.find((task) => task.id === 'root')?.status).toBe('doing');
+	});
+
+	it('lets a batch complete a whole subtree from leaves to root', () => {
+		seedTask(db, { id: 'root', status: 'doing' });
+		seedTask(db, { id: 'second', parentTaskId: 'root', status: 'doing' });
+		seedTask(db, { id: 'third', parentTaskId: 'second', status: 'todo' });
+		bulkUpdateHandler(db, { task_ids: ['root', 'second', 'third'], status: 'done' });
+		expect((db.snapshot() as Array<{ status: string }>).every((task) => task.status === 'done')).toBe(true);
+	});
+
+	it('does not complete a parent in a batch that omits an active grandchild', () => {
+		seedTask(db, { id: 'root', status: 'doing' });
+		seedTask(db, { id: 'second', parentTaskId: 'root', status: 'done' });
+		seedTask(db, { id: 'third', parentTaskId: 'second', status: 'todo' });
+		const result = bulkUpdateHandler(db, { task_ids: ['root'], status: 'done' }) as { blocked?: string[] };
+		expect(result.blocked).toEqual(['root']);
+		expect((db.snapshot() as Array<{ id: string; status: string }>).find((task) => task.id === 'root')?.status).toBe('doing');
+	});
+
+	it('repeats a completed parent with fresh second and third-level tasks', () => {
+		seedTask(db, { id: 'root', status: 'doing', dueEnd: 86_400_000, repeat: { type: 'daily', interval: 1 } });
+		seedTask(db, { id: 'second', parentTaskId: 'root', status: 'done' });
+		seedTask(db, { id: 'third', parentTaskId: 'second', status: 'done' });
+		updateTaskHandler(db, { task_id: 'root', status: 'done' });
+		const tasks = db.snapshot() as Array<{ id: string; parentTaskId?: string; status: string }>;
+		const nextRoot = tasks.find((task) => task.id !== 'root' && !task.parentTaskId)!;
+		const nextSecond = tasks.find((task) => task.parentTaskId === nextRoot.id)!;
+		const nextThird = tasks.find((task) => task.parentTaskId === nextSecond.id)!;
+		expect([nextRoot.status, nextSecond.status, nextThird.status]).toEqual(['todo', 'todo', 'todo']);
+	});
+
+	it('applies a template with a third-level child', () => {
+		const created = createTemplateHandler(db, {
+			name: '发布流程', title: '发布网站',
+			child_tasks: [{ title: '准备内容', children: [{ title: '校对文案' }] }],
+		}) as { template_id: string };
+		const applied = applyTemplateHandler(db, { template_id: created.template_id }) as { task_id: string };
+		const tasks = db.snapshot() as Array<{ id: string; parentTaskId?: string; title: string }>;
+		const second = tasks.find((task) => task.parentTaskId === applied.task_id)!;
+		expect(second.title).toBe('准备内容');
+		expect(tasks.find((task) => task.parentTaskId === second.id)?.title).toBe('校对文案');
+	});
+
+	it('returns ancestry in flat search results after filtering away ancestors', () => {
+		seedTask(db, { id: 'root', title: '发布网站' });
+		seedTask(db, { id: 'second', title: '准备内容', parentTaskId: 'root' });
+		seedTask(db, { id: 'third', title: '校对文案', parentTaskId: 'second' });
+		const result = searchTasksHandler(db, { keyword: '校对' }) as { tasks: Array<Record<string, unknown>> };
+		expect(result.tasks).toHaveLength(1);
+		expect(result.tasks[0]).toMatchObject({ level: 3, path: [
+			{ id: 'root', title: '发布网站' }, { id: 'second', title: '准备内容' }, { id: 'third', title: '校对文案' },
+		] });
+	});
+
+	it('archives all descendants when archiving the root through MCP', () => {
+		seedTask(db, { id: 'root' });
+		seedTask(db, { id: 'second', parentTaskId: 'root' });
+		seedTask(db, { id: 'third', parentTaskId: 'second' });
+		updateTaskHandler(db, { task_id: 'root', archived: true });
+		expect((db.snapshot() as Array<{ archivedAt?: number }>).every((task) => task.archivedAt !== undefined)).toBe(true);
+	});
+
+	it('bulk archiving a parent includes its grandchildren', () => {
+		seedTask(db, { id: 'root' });
+		seedTask(db, { id: 'second', parentTaskId: 'root' });
+		seedTask(db, { id: 'third', parentTaskId: 'second' });
+		bulkUpdateHandler(db, { task_ids: ['root'], archived: true });
+		expect((db.snapshot() as Array<{ archivedAt?: number }>).every((task) => task.archivedAt !== undefined)).toBe(true);
+	});
+
+	it('rejects repeat rules that overlap along one parent path', () => {
+		seedTask(db, { id: 'root', repeat: { type: 'daily', interval: 1 } });
+		expect(() => createTaskHandler(db, {
+			title: '子任务', parent_task_id: 'root', repeat: { type: 'weekly', interval: 1 },
+		})).toThrow('重复规则');
+		seedTask(db, { id: 'second', parentTaskId: 'root' });
+		expect(() => updateTaskHandler(db, {
+			task_id: 'second', repeat: { type: 'weekly', interval: 1 },
+		})).toThrow('重复规则');
+	});
+
+	it('deletes a second-level task and its third-level descendants without orphans', () => {
+		seedTask(db, { id: 'root' });
+		seedTask(db, { id: 'second', parentTaskId: 'root' });
+		seedTask(db, { id: 'third', parentTaskId: 'second' });
+		deleteSubtaskHandler(db, { task_id: 'root', subtask_id: 'second' });
+		expect((db.snapshot() as Array<{ id: string }>).map((task) => task.id)).toEqual(['root']);
+	});
+
+	it('rejects adding a child under an orphaned historical task', () => {
+		seedTask(db, { id: 'orphan', parentTaskId: 'missing' });
+		expect(() => createTaskHandler(db, { title: '新子任务', parent_task_id: 'orphan' })).toThrow('层级待整理');
+	});
+
+	it('moves a child to the top level with an explicit boolean parameter', () => {
+		seedTask(db, { id: 'root' });
+		seedTask(db, { id: 'second', parentTaskId: 'root' });
+		updateTaskHandler(db, { task_id: 'second', detach_from_parent: true });
+		expect((db.snapshot() as Array<{ id: string; parentTaskId?: string }>).find((task) => task.id === 'second')?.parentTaskId).toBeUndefined();
+	});
+
+	it('inherits parent organization defaults when creating a child through MCP', () => {
+		seedTask(db, { id: 'root', priority: 'high', tags: ['发布'], group: '网站' });
+		const created = createTaskHandler(db, { title: '准备内容', parent_task_id: 'root' }) as { id: string };
+		expect((db.snapshot() as Array<Record<string, unknown>>).find((task) => task.id === created.id)).toMatchObject({
+			priority: 'high', tags: ['发布'], group: '网站',
+		});
+	});
+
+	it('reports completed ancestors reopened by creating a child', () => {
+		seedTask(db, { id: 'root', status: 'done' });
+		const result = createTaskHandler(db, { title: '新增工作', parent_task_id: 'root' }) as { reopened_ancestor_ids?: string[] };
+		expect(result.reopened_ancestor_ids).toEqual(['root']);
+		expect((db.snapshot() as Array<{ id: string; status: string }>).find((task) => task.id === 'root')?.status).toBe('doing');
+	});
+
+	it('reports completed ancestors reopened by a bulk status change', () => {
+		seedTask(db, { id: 'root', status: 'done' });
+		seedTask(db, { id: 'second', parentTaskId: 'root', status: 'done' });
+		const result = bulkUpdateHandler(db, { task_ids: ['second'], status: 'todo' }) as { reopened_ancestor_ids?: string[] };
+		expect(result.reopened_ancestor_ids).toEqual(['root']);
 	});
 });
 

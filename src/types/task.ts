@@ -29,6 +29,7 @@ export interface RepeatRule {
 
 export interface Task {
 	id: string;
+	childOrder?: string[];
 	/** 父任务 id；存在时当前任务是该父任务的直接子任务。 */
 	parentTaskId?: string;
 	title: string;
@@ -69,6 +70,8 @@ export interface TaskTemplateChild {
 	tags: string[];
 	group: string;
 	description: string;
+	/** 三级任务模板；仅二级节点可以包含此字段。 */
+	children?: TaskTemplateChild[];
 }
 
 export type TaskTemplateDateRule =

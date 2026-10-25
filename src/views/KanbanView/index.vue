@@ -8,6 +8,7 @@ import TaskEditor from '../../components/TaskEditor.vue';
 import TaskQuickActions from '../../components/TaskQuickActions.vue';
 import ViewToolbar from '../../components/ViewToolbar.vue';
 import { useTaskQuickActions } from '../../composables/useTaskQuickActions';
+import { isSubtaskOrderDrag } from '../../composables/useSubtaskReorder';
 import { DEFAULT_TASK_SORT_CONFIG } from '../../services/filterUtils';
 import { searchAndSortTasks } from '../../services/searchService';
 import { taskService } from '../../services/taskService';
@@ -48,6 +49,7 @@ import type { SaveTaskInput, Task, TaskSearchFilter, TaskSortConfig, TaskStatus 
         { ...props.filter },
         effectiveSort.value,
       ),
+      props.tasks,
     ),
   );
 
@@ -99,6 +101,7 @@ import type { SaveTaskInput, Task, TaskSearchFilter, TaskSortConfig, TaskStatus 
   };
 
   const handleDragOver = (event: DragEvent, status: TaskStatus): void => {
+    if (isSubtaskOrderDrag(event)) return;
     event.preventDefault();
     dragOverStatus.value = status;
     if (event.dataTransfer) {
@@ -113,6 +116,7 @@ import type { SaveTaskInput, Task, TaskSearchFilter, TaskSortConfig, TaskStatus 
   };
 
   const handleDrop = (event: DragEvent, status: TaskStatus): void => {
+    if (isSubtaskOrderDrag(event)) return;
     event.preventDefault();
     const taskId = event.dataTransfer?.getData('text/plain') || draggingTaskId.value;
     draggingTaskId.value = '';
@@ -161,10 +165,11 @@ import type { SaveTaskInput, Task, TaskSearchFilter, TaskSortConfig, TaskStatus 
         <!-- Cards -->
         <div class="column-cards">
           <TaskCard v-for="task in columns[status]" :key="task.id" :task="task" variant="panel"
-            priority-display="stripe" :show-status-toggle="false" :depth="getTaskDepth(task)"
+            :order-tasks="tasks" :order-visible="columns[status]" :order-scope="`kanban:${status}`" @reordered="handleSaved"
+            priority-display="stripe" :show-status-toggle="false" :depth="0"
             :parent-title="getParentTitle(task)" draggable="true"
             :class="{ 'task-card--dragging': draggingTaskId === task.id }" @dragstart="handleDragStart($event, task)"
-            @dragend="handleDragEnd" @click="handleOpenEdit">
+            @dragend="handleDragEnd" @click="handleOpenEdit" @open-ancestor="handleOpenEdit">
             <template #actions="{ task: t }">
               <PomodoroStartButton :task="t" />
               <TaskQuickActions :task="t" @cycle-status="quickActions.cycleStatus"

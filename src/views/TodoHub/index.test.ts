@@ -135,6 +135,21 @@ afterEach(() => {
 });
 
 describe('便签跳转到主界面编辑器', () => {
+	it('opens the requested task by ID', async () => {
+		settingsState.value = baseSettings();
+		getUiState.mockReturnValue({ currentView: 'list', activeSection: 'today', activeFilter: {}, activeSort: [] });
+		vi.mocked(taskService.getAll).mockReturnValue([{
+			id: 'target', title: '检查发布内容', status: 'todo', priority: 'medium', tags: [], group: '',
+			description: '', subtasks: [], createdAt: 1, updatedAt: 1,
+		}]);
+		const root = await mountTodoHub();
+		window.dispatchEvent(new CustomEvent('jianyue:open-task', { detail: 'target' }));
+		await nextTick();
+		expect(root.querySelector('[data-testid="hub-task-editor"]')?.textContent).toContain('检查发布内容');
+	});
+});
+
+describe('TodoHub 冷启动', () => {
 	it('清除上次筛选并进入今天，同时保留视图与排序', async () => {
 		settingsState.value = baseSettings();
 		const activeSort: TaskSortConfig = [{ field: 'createdAt', order: 'desc' }];

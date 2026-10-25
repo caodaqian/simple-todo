@@ -65,6 +65,31 @@ const createTemplateFixture = (overrides: Partial<TaskTemplate> = {}): TaskTempl
 describe('templateService', () => {
 	const dbStorage = new MockDbStorage();
 
+	it('saves manual child order in templates and remaps it to newly created ids', () => {
+		const parent = taskService.create({ title: '有序父任务', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		const first = taskService.addSubtask(parent.id, '第一项')!;
+		const second = taskService.addSubtask(parent.id, '第二项')!;
+		taskService.reorderSubtasks(parent.id, [first.id, second.id], [second.id, first.id], [first.id, second.id]);
+		const template = templateService.createFromTask('有序模板', taskService.getById(parent.id)!, [first, second]);
+		expect(template.childTasks.map((child) => child.title)).toEqual(['第二项', '第一项']);
+		const created = templateService.applyTemplate(template.id);
+		const children = taskService.getChildTasks(created.id);
+		expect(children.map((child) => child.title)).toEqual(['第二项', '第一项']);
+		expect(children.every((child) => child.id !== first.id && child.id !== second.id)).toBe(true);
+	});
+
+	it('saves and applies a third-level subtree', () => {
+		const root = taskService.create({ title: '发布网站', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		const second = taskService.addSubtask(root.id, '准备内容')!;
+		const third = taskService.addSubtask(second.id, '校对文案')!;
+		const template = templateService.createFromTask('发布模板', taskService.getById(root.id)!, [second, third]);
+		expect(template.childTasks[0]).toMatchObject({ title: '准备内容', children: [{ title: '校对文案' }] });
+		const applied = templateService.applyTemplate(template.id);
+		const appliedSecond = taskService.getChildTasks(applied.id)[0]!;
+		expect(taskService.getChildTasks(appliedSecond.id).map((child) => child.title)).toEqual(['校对文案']);
+		expect(appliedSecond.id).not.toBe(second.id);
+	});
+
 	beforeEach(() => {
 		dbStorage.clear();
 		// 显式写入空数组，避免单例 memoryTemplates 缓存干扰跨用例断言

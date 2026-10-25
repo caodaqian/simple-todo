@@ -45,6 +45,7 @@ import ListView from '../ListView/index.vue';
   const settings = ref<AppSettings>(settingsService.getSettings());
   const settingsPanelVisible = ref(false);
   const editorVisible = ref(false);
+  const selectedEditorTask = ref<Task | null>(null);
   const templateLibraryVisible = ref(false);
   const templateLibraryMode = ref<'select' | 'manage'>('select');
   const initialTemplateId = ref<string | undefined>(undefined);
@@ -334,6 +335,7 @@ import ListView from '../ListView/index.vue';
   };
 
   const openNewTask = (): void => {
+    selectedEditorTask.value = null;
     initialTemplateId.value = undefined;
     newTaskMenuOpen.value = false;
     editorVisible.value = true;
@@ -346,6 +348,7 @@ import ListView from '../ListView/index.vue';
   };
 
   const createFromTemplate = (templateId: string): void => {
+    selectedEditorTask.value = null;
     initialTemplateId.value = templateId;
     editorVisible.value = true;
   };
@@ -372,8 +375,20 @@ import ListView from '../ListView/index.vue';
   /* ── External change refresh ──────────────────────────────────── */
   // preload MCP tools dispatch this event after writing to dbStorage.
   const TASKS_CHANGED_EVENT = 'jianyue:tasks-changed';
+  const OPEN_TASK_EVENT = 'jianyue:open-task';
   const handleTasksChanged = (): void => {
     loadTasks();
+  };
+  const handleOpenTaskRequest = (event: Event): void => {
+    const taskId = (event as CustomEvent<unknown>).detail;
+    if (typeof taskId !== 'string' || activeViewRef.value?.prepareToLeave?.() === false) return;
+    loadTasks();
+    const task = tasks.value.find((candidate) => candidate.id === taskId);
+    if (!task) return;
+    initialTemplateId.value = undefined;
+    selectedEditorTask.value = task;
+    editorVisible.value = true;
+    window.utools?.showMainWindow?.();
   };
 
   // 从持久化 uiState 重新水合四个视图 ref（云同步恢复后同步另一端变更）。
@@ -401,6 +416,7 @@ import ListView from '../ListView/index.vue';
     loadTasks();
     utoolsTaskSearch.activate();
     window.addEventListener(TASKS_CHANGED_EVENT, handleTasksChanged);
+    window.addEventListener(OPEN_TASK_EVENT, handleOpenTaskRequest);
     // Fallback: refresh when uTools restores db from cloud.
     const utools = window.utools;
     if (utools && typeof (utools as unknown as { onDbRestore?: unknown }).onDbRestore === 'function') {
@@ -424,6 +440,7 @@ import ListView from '../ListView/index.vue';
   onUnmounted(() => {
     utoolsTaskSearch.dispose();
     window.removeEventListener(TASKS_CHANGED_EVENT, handleTasksChanged);
+    window.removeEventListener(OPEN_TASK_EVENT, handleOpenTaskRequest);
   });
 </script>
 
@@ -648,6 +665,7 @@ ref="filterToolbarRef"
       <!-- Views -->
       <div class="hub-view-container">
         <ListView
+          ref="activeViewRef"
           v-if="currentView === 'list'"
           :tasks="tasks"
           :filter="currentFilter"
@@ -655,19 +673,20 @@ ref="filterToolbarRef"
           @refresh="loadTasks"
         />
         <KanbanView
+          ref="activeViewRef"
           v-else-if="currentView === 'kanban'"
           :tasks="tasks"
           :filter="currentFilter"
           :sort="activeSort"
           @refresh="loadTasks"
         />
-        <EisenhowerView v-else-if="currentView === 'eisenhower'" :tasks="tasks" :filter="currentFilter" :sort="activeSort" @refresh="loadTasks" />
-        <CalendarView v-else :tasks="tasks" :filter="currentFilter" :sort="activeSort" @refresh="loadTasks" />
+        <EisenhowerView ref="activeViewRef" v-else-if="currentView === 'eisenhower'" :tasks="tasks" :filter="currentFilter" :sort="activeSort" @refresh="loadTasks" />
+        <CalendarView ref="activeViewRef" v-else :tasks="tasks" :filter="currentFilter" :sort="activeSort" @refresh="loadTasks" />
       </div>
     </main>
 
     <!-- ── Overlays ─────────────────────────────────────────── -->
-    <TaskEditor v-model="editorVisible" :task="null"
+    <TaskEditor v-model="editorVisible" :task="selectedEditorTask"
       v-bind="initialTemplateId === undefined ? {} : { initialTemplateId }" @saved="handleTaskSaved" />
     <TemplateLibraryPanel v-model="templateLibraryVisible" :mode="templateLibraryMode" @select="createFromTemplate" />
     <SettingsPanel v-model="settingsPanelVisible" :settings="settings" @change="handleSettingsChange"

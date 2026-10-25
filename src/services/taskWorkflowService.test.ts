@@ -197,6 +197,16 @@ describe('taskWorkflowService', () => {
 		});
 	});
 
+	it('completes a selected three-level subtree in one batch', () => {
+		taskService.replaceAll([
+			makeTask({ id: 'root', status: 'doing' }),
+			makeTask({ id: 'second', parentTaskId: 'root', status: 'doing' }),
+			makeTask({ id: 'third', parentTaskId: 'second', status: 'todo' }),
+		]);
+		expect(taskWorkflowService.bulkUpdateStatus(['root', 'second', 'third'], 'done')).toBe(3);
+		expect(taskService.getAll().every((task) => task.status === 'done')).toBe(true);
+	});
+
 	it('sends a summary notification for bulk completion', () => {
 		taskService.replaceAll([
 			makeTask({ id: 't1', title: '一', status: 'todo' }),

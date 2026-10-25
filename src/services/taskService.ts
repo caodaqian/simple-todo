@@ -18,6 +18,8 @@ import {
 } from './documentStore';
 import { buildNextInstance, shouldSpawnNext } from './repeatService';
 import { STORAGE_KEYS } from './storageKeys';
+import { assertValidTaskParent, getDescendantIds, getSubtreeIds, getTaskPath } from './taskHierarchy';
+import { getOrderedChildren, mergeVisibleChildOrder, orderTasksByParent } from './taskOrderService';
 
 interface UtoolsDbStorage {
 	getItem(key: string): unknown;
@@ -133,6 +135,7 @@ const toTask = (value: unknown): Task | null => {
 		subtasks,
 		createdAt,
 		updatedAt,
+		childOrder,
 		completedAt,
 		reminderOffset,
 		remindedAt,
@@ -215,6 +218,7 @@ const toTask = (value: unknown): Task | null => {
 		subtasks: normalizedSubtasks,
 		createdAt,
 		updatedAt,
+		...(Array.isArray(childOrder) ? { childOrder: [...new Set(childOrder.filter((id): id is string => typeof id === 'string'))] } : {}),
 		...(completedAt !== undefined ? { completedAt } : {}),
 		...(normalizedRange.dueStart !== undefined ? { dueStart: normalizedRange.dueStart } : {}),
 		...(normalizedRange.dueEnd !== undefined ? { dueEnd: normalizedRange.dueEnd } : {}),
@@ -293,6 +297,7 @@ const cloneSubtasks = (subtasks: Subtask[] = []): Subtask[] => subtasks.map((sub
 
 const cloneTask = (task: Task): Task => ({
 	...task,
+	...(task.childOrder ? { childOrder: [...task.childOrder] } : {}),
 	tags: [...task.tags],
 	subtasks: cloneSubtasks(task.subtasks),
 });
@@ -329,21 +334,16 @@ const withArchivedState = (task: Task, archivedAt: number | undefined, now: numb
 	return next;
 };
 
-const getArchiveCascadeIds = (tasks: Task[], taskIds: Iterable<string>): Set<string> => {
-	const existingIds = new Set(tasks.map((task) => task.id));
-	const ids = new Set<string>();
-	for (const taskId of taskIds) {
-		if (existingIds.has(taskId)) {
-			ids.add(taskId);
-		}
-	}
+const getArchiveCascadeIds = (tasks: Task[], taskIds: Iterable<string>): Set<string> => getSubtreeIds(taskIds, tasks);
 
-	for (const task of tasks) {
-		if (task.parentTaskId && ids.has(task.parentTaskId)) {
-			ids.add(task.id);
-		}
-	}
-	return ids;
+const assertRepeatCompatible = (tasks: Task[], task: Task): void => {
+	if (!task.repeat) return;
+	const ancestorHasRepeat = task.parentTaskId
+		? getTaskPath(task.parentTaskId, tasks).some((ancestor) => !!ancestor.repeat)
+		: false;
+	const descendants = getDescendantIds(task.id, tasks);
+	const descendantHasRepeat = tasks.some((candidate) => descendants.has(candidate.id) && !!candidate.repeat);
+	if (ancestorHasRepeat || descendantHasRepeat) throw new Error('同一路径上的父子任务不能同时设置重复规则');
 };
 
 const migrateLegacySubtasks = (tasks: Task[]): { tasks: Task[]; migrated: boolean } => {
@@ -437,6 +437,7 @@ const toSavePayload = (input: SaveTaskInput, now: number, existing?: Task): Task
 		subtasks: cloneSubtasks(input.subtasks ?? existing?.subtasks ?? []),
 		createdAt: existing?.createdAt ?? input.createdAt ?? now,
 		updatedAt: existing ? now : input.updatedAt ?? now,
+		...((input.childOrder ?? existing?.childOrder) ? { childOrder: [...(input.childOrder ?? existing!.childOrder!)] } : {}),
 	};
 	let normalizedSaveRange = normalizeDateRange(
 		dueStart !== undefined ? dueStart : undefined,
@@ -543,11 +544,13 @@ class TaskService {
 	}
 
 	getChildTasks(parentTaskId: string): Task[] {
-		return this.getAll().filter((task) => task.parentTaskId === parentTaskId);
+		return getOrderedChildren(parentTaskId, this.getAll());
 	}
 
 	getIncompleteChildTasks(parentTaskId: string): Task[] {
-		return this.getChildTasks(parentTaskId).filter((task) => task.status !== 'done');
+		const tasks = this.getAll();
+		const descendants = getDescendantIds(parentTaskId, tasks);
+		return tasks.filter((task) => descendants.has(task.id) && task.status !== 'done');
 	}
 
 	getParentTask(task: Task): Task | null {
@@ -557,43 +560,28 @@ class TaskService {
 		return this.getById(task.parentTaskId);
 	}
 
-	getTasksInParentOrder(tasks: Task[] = this.getAll()): Task[] {
-		const source = tasks.map(cloneTask);
-		const taskIds = new Set(source.map((task) => task.id));
-		const childTasksByParent = new Map<string, Task[]>();
-		const appendedIds = new Set<string>();
-		const ordered: Task[] = [];
+	getTasksInParentOrder(tasks: Task[] = this.getAll(), allTasks: Task[] = tasks): Task[] {
+		return orderTasksByParent(tasks, allTasks);
+	}
 
-		for (const task of source) {
-			if (!task.parentTaskId) {
-				continue;
-			}
-			const siblings = childTasksByParent.get(task.parentTaskId) ?? [];
-			siblings.push(task);
-			childTasksByParent.set(task.parentTaskId, siblings);
+	reorderSubtasks(parentId: string, visible: string[], reordered: string[], expected: string[]): Task | null {
+		const tasks = this.getAll();
+		const parentIndex = tasks.findIndex((task) => task.id === parentId);
+		const parent = tasks[parentIndex];
+		if (!parent) return null;
+		const full = getOrderedChildren(parentId, tasks).map((task) => task.id);
+		if (new Set(expected).size !== expected.length
+			|| JSON.stringify(full.filter((id) => expected.includes(id))) !== JSON.stringify(expected)) return null;
+		const childOrder = mergeVisibleChildOrder(full, visible, reordered);
+		if (!childOrder) return null;
+		if (JSON.stringify(full) === JSON.stringify(childOrder)) return parent;
+		const updated = { ...parent, childOrder, updatedAt: Date.now() };
+		tasks[parentIndex] = updated;
+		try { this.saveAll(tasks); } catch (error) {
+			if (error instanceof TaskDocumentWriteError && error.result.status === 'conflict') return null;
+			throw error;
 		}
-
-		for (const task of source) {
-			if (task.parentTaskId) {
-				continue;
-			}
-			ordered.push(task);
-			appendedIds.add(task.id);
-			for (const child of childTasksByParent.get(task.id) ?? []) {
-				ordered.push(child);
-				appendedIds.add(child.id);
-			}
-		}
-
-		for (const task of source) {
-			if (!task.parentTaskId || appendedIds.has(task.id) || taskIds.has(task.parentTaskId)) {
-				continue;
-			}
-			ordered.push(task);
-			appendedIds.add(task.id);
-		}
-
-		return ordered;
+		return updated;
 	}
 
 	/** 聚合所有任务用过的标签，按出现频次降序、名称升序稳定排序 */
@@ -632,6 +620,15 @@ class TaskService {
 		return this.saveTaskFromTasks(input, this.getTasksForWrite());
 	}
 
+	private appendChildOrder(tasks: Task[], child: Task): void {
+		if (!child.parentTaskId) return;
+		const index = tasks.findIndex((task) => task.id === child.parentTaskId);
+		const parent = tasks[index];
+		if (!parent) return;
+		const childOrder = getOrderedChildren(parent.id, tasks).filter((task) => task.id !== child.id).map((task) => task.id);
+		tasks[index] = { ...parent, childOrder: [...childOrder, child.id] };
+	}
+
 	private saveTaskFromTasks(input: SaveTaskInput, tasks: Task[]): Task {
 		const now = Date.now();
 
@@ -643,16 +640,33 @@ class TaskService {
 
 			const existing = tasks[index]!;
 			const next = toSavePayload(input, now, existing);
-			tasks[index] = next;
-			this.saveAll(tasks);
-			if (existing.status !== 'doing' && next.status === 'doing') {
-				this.promoteParentIfTodo(next.parentTaskId);
+			if (next.parentTaskId !== existing.parentTaskId) {
+				assertValidTaskParent(tasks, next.id, next.parentTaskId);
+				this.saveBackup(tasks);
 			}
+			if (next.repeat && (JSON.stringify(next.repeat) !== JSON.stringify(existing.repeat)
+				|| next.parentTaskId !== existing.parentTaskId)) assertRepeatCompatible(tasks, next);
+			if (existing.status !== 'done' && next.status === 'done') {
+				const descendants = getDescendantIds(next.id, tasks);
+				if (tasks.some((task) => descendants.has(task.id) && task.status !== 'done')) {
+					throw new Error('仍有未完成子任务，不能完成任务');
+				}
+			}
+			tasks[index] = next;
+			if (next.parentTaskId !== existing.parentTaskId) this.appendChildOrder(tasks, next);
+			if (next.status !== 'done' && (next.status !== existing.status || next.parentTaskId !== existing.parentTaskId)) {
+				this.promoteAncestors(tasks, next);
+			}
+			this.saveAll(tasks);
 			return next;
 		}
 
 		const created = toSavePayload(input, now);
+		assertValidTaskParent(tasks, created.id, created.parentTaskId);
+		assertRepeatCompatible(tasks, created);
 		tasks.push(created);
+		this.appendChildOrder(tasks, created);
+		if (created.status !== 'done') this.promoteAncestors(tasks, created);
 		this.saveAll(tasks);
 		return created;
 	}
@@ -686,6 +700,7 @@ class TaskService {
 			tags: updates.tags ? [...updates.tags] : [...current.tags],
 			group: updates.group ?? current.group,
 			description: updates.description ?? current.description,
+			...(updates.childOrder !== undefined ? { childOrder: [...updates.childOrder] } : {}),
 			subtasks: updates.subtasks ? cloneSubtasks(updates.subtasks) : cloneSubtasks(current.subtasks),
 			createdAt: current.createdAt,
 			updatedAt: current.updatedAt,
@@ -821,7 +836,8 @@ class TaskService {
 
 	delete(taskId: string): boolean {
 		const tasks = this.getTasksForWrite();
-		const next = tasks.filter((task) => task.id !== taskId && task.parentTaskId !== taskId);
+		const deletedIds = getSubtreeIds([taskId], tasks);
+		const next = tasks.filter((task) => !deletedIds.has(task.id));
 
 		if (next.length === tasks.length) {
 			return false;
@@ -844,6 +860,8 @@ class TaskService {
 		if (!task) {
 			return null;
 		}
+		const path = getTaskPath(taskId, this.getAll());
+		if (path.length >= 3 || path[0]?.parentTaskId) return null;
 
 		const child = this.saveTask({
 			title,
@@ -876,9 +894,7 @@ class TaskService {
 		if (!tasks.some((task) => task.id === subtaskId && task.parentTaskId === taskId)) {
 			return false;
 		}
-
-		this.saveAll(tasks.filter((task) => task.id !== subtaskId));
-		return true;
+		return this.delete(subtaskId);
 	}
 
 	changeStatus(taskId: string, status: TaskStatus): Task | null {
@@ -892,25 +908,21 @@ class TaskService {
 		return updated;
 	}
 
-	/**
-	 * 直属子任务进入 doing 时，若父任务仍是 todo，自动提升为 doing。
-	 * 不影响 done/doing 父任务，不递归到更上层。
-	 */
-	private promoteParentIfTodo(parentTaskId: string | undefined): void {
-		if (!parentTaskId) return;
-		const tasks = this.getTasksForWrite();
-		const parentIndex = tasks.findIndex((task) => task.id === parentTaskId);
-		if (parentIndex === -1) return;
-		const parent = tasks[parentIndex]!;
-		if (parent.status !== 'todo') return;
-		tasks[parentIndex] = {
-			...parent,
-			tags: [...parent.tags],
-			subtasks: cloneSubtasks(parent.subtasks),
-			status: 'doing',
-			updatedAt: Date.now(),
-		};
-		this.saveAll(tasks);
+	private promoteAncestors(tasks: Task[], child: Task): void {
+		const visited = new Set<string>([child.id]);
+		let parentId = child.parentTaskId;
+		while (parentId && !visited.has(parentId)) {
+			visited.add(parentId);
+			const index = tasks.findIndex((task) => task.id === parentId);
+			if (index < 0) break;
+			const parent = tasks[index]!;
+			if (parent.status === 'done' || (parent.status === 'todo' && child.status === 'doing')) {
+				const reopened: Task = { ...parent, status: 'doing', updatedAt: Date.now() };
+				delete reopened.completedAt;
+				tasks[index] = reopened;
+			}
+			parentId = parent.parentTaskId;
+		}
 	}
 
 	/**
@@ -926,8 +938,47 @@ class TaskService {
 		if (idx !== -1 && next.repeat !== undefined) {
 			tasks[idx] = { ...tasks[idx]!, repeat: next.repeat };
 		}
-		tasks.push(next);
+		this.appendRepeatedSubtree(tasks, task, next);
 		this.saveAll(tasks);
+	}
+
+	private appendRepeatedSubtree(tasks: Task[], source: Task, next: Task): void {
+		const descendants = getDescendantIds(source.id, tasks);
+		const originals = tasks.filter((task) => descendants.has(task.id));
+		const idMap = new Map<string, string>([[source.id, next.id]]);
+		for (const original of originals) idMap.set(original.id, generateTaskId());
+		const oldDeadline = getTaskDeadline(source) ?? Date.now();
+		const newDeadline = getTaskDeadline(next) ?? oldDeadline;
+		const shift = newDeadline - oldDeadline;
+		const mapChildOrder = (task: Task): string[] | undefined => task.childOrder
+			?.map((id) => idMap.get(id)).filter((id): id is string => !!id);
+		const nextOrder = mapChildOrder(source);
+		if (nextOrder) next.childOrder = nextOrder;
+		tasks.push(next);
+		this.appendChildOrder(tasks, next);
+		for (const original of originals) {
+			const cloned: Task = {
+				...original,
+				id: idMap.get(original.id)!,
+				parentTaskId: idMap.get(original.parentTaskId!)!,
+				status: 'todo',
+				tags: [...original.tags],
+				subtasks: [],
+				createdAt: Date.now(),
+				updatedAt: Date.now(),
+			};
+			const order = mapChildOrder(original);
+			if (order) cloned.childOrder = order;
+			if (original.dueDate !== undefined) cloned.dueDate = original.dueDate + shift;
+			if (original.dueStart !== undefined) cloned.dueStart = original.dueStart + shift;
+			if (original.dueEnd !== undefined) cloned.dueEnd = original.dueEnd + shift;
+			delete cloned.completedAt;
+			delete cloned.remindedAt;
+			delete cloned.snoozedUntil;
+			delete cloned.archivedAt;
+			delete cloned.repeat;
+			tasks.push(cloned);
+		}
 	}
 
 	bulkUpdate(
@@ -943,7 +994,8 @@ class TaskService {
 		const tasks = this.getTasksForWrite();
 		const blockedParentIds = updates.status === 'done'
 			? new Set(tasks
-				.filter((task) => idSet.has(task.id) && tasks.some((child) => child.parentTaskId === task.id && child.status !== 'done'))
+				.filter((task) => idSet.has(task.id) && tasks.some((child) =>
+					getDescendantIds(task.id, tasks).has(child.id) && child.status !== 'done' && !idSet.has(child.id)))
 				.map((task) => task.id))
 			: new Set<string>();
 		let count = 0;
@@ -978,21 +1030,9 @@ class TaskService {
 				if (next.repeat !== undefined) {
 					tasks[i] = { ...updated, repeat: next.repeat };
 				}
-				tasks.push(next);
+				this.appendRepeatedSubtree(tasks, updated, next);
 			}
-			if (task.status !== 'doing' && updated.status === 'doing' && updated.parentTaskId) {
-				const parentIndex = tasks.findIndex((candidate) => candidate.id === updated.parentTaskId);
-				const parent = parentIndex === -1 ? undefined : tasks[parentIndex];
-				if (parent && parent.status === 'todo') {
-					tasks[parentIndex] = {
-						...parent,
-						tags: [...parent.tags],
-						subtasks: cloneSubtasks(parent.subtasks),
-						status: 'doing',
-						updatedAt: now,
-					};
-				}
-			}
+			if (task.status !== updated.status && updated.status !== 'done') this.promoteAncestors(tasks, updated);
 			count += 1;
 		}
 
@@ -1008,8 +1048,8 @@ class TaskService {
 			return 0;
 		}
 
-		const idSet = new Set(taskIds);
 		const tasks = this.getTasksForWrite();
+		const idSet = getSubtreeIds(taskIds, tasks);
 		const next = tasks.filter((task) => !idSet.has(task.id));
 		const removed = tasks.length - next.length;
 

@@ -22,7 +22,243 @@ describe('StickyNoteWindow', () => {
 	let app: App<Element> | null = null;
 	let root: HTMLDivElement | null = null;
 
+	const mount = async (): Promise<void> => {
+		root = document.createElement('div');
+		document.body.append(root);
+		app = createApp(StickyNoteWindow);
+		app.mount(root);
+		await nextTick();
+	};
+
+	it('清单突出任务、描述摘要和子任务进度，子任务在父任务详情中显示', async () => {
+		taskService.replaceAll([
+			task({ id: 'parent', title: '交付方案', description: '**重点**：核对验收范围。', childOrder: ['child'] }),
+			task({ id: 'child', title: '核对资料', parentTaskId: 'parent' }),
+		]);
+		await mount();
+		const rows = root!.querySelectorAll('.sticky-task');
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.textContent).toContain('交付方案');
+		expect(rows[0]?.textContent).toContain('重点：核对验收范围。');
+		expect(rows[0]?.textContent).toContain('0/1');
+		expect(rows[0]?.textContent).not.toContain('核对资料');
+	});
+
+	it('看板便签仍按子任务自己的状态展示分组', async () => {
+		window.sessionStorage.setItem('jianyue.sticky.init', JSON.stringify({
+			type: 'sticky-note',
+			source: { sourceKind: 'current', title: '看板', view: 'kanban', section: 'inbox', filter: {}, updatedAt: 1 },
+		}));
+		taskService.replaceAll([
+			task({ id: 'parent', title: '主任务', status: 'todo', childOrder: ['child'] }),
+			task({ id: 'child', title: '进行中的子任务', status: 'doing', parentTaskId: 'parent' }),
+		]);
+		await mount();
+		expect(root!.querySelectorAll('.sticky-task')).toHaveLength(2);
+		expect(root!.textContent).toContain('进行中');
+	});
+
+	it('从分组便签直接打开三级任务时返回原分组列表', async () => {
+		window.sessionStorage.setItem('jianyue.sticky.init', JSON.stringify({
+			type: 'sticky-note', source: { sourceKind: 'current', title: '看板', view: 'kanban', section: 'inbox', filter: {}, updatedAt: 1 },
+		}));
+		taskService.replaceAll([
+			task({ id: 'root', title: '发布网站', status: 'todo' }),
+			task({ id: 'second', title: '准备内容', parentTaskId: 'root', status: 'todo' }),
+			task({ id: 'third', title: '校对文案', parentTaskId: 'second', status: 'doing' }),
+		]);
+		await mount();
+		root!.querySelector<HTMLButtonElement>('.sticky-task__open[data-task-id="third"]')!.click();
+		await nextTick();
+		expect(root!.querySelector('.sticky-detail__breadcrumb')?.textContent).toContain('发布网站');
+		root!.querySelector<HTMLButtonElement>('.sticky-detail__close')!.click();
+		await nextTick();
+		expect(root!.querySelector('.sticky-detail')).toBeNull();
+		expect(root!.querySelector('.sticky-body')?.textContent).toContain('校对文案');
+	});
+
+	it('从便签详情请求在主界面编辑当前任务', async () => {
+		const sendToParent = vi.fn();
+		Object.defineProperty(window, 'utools', { configurable: true, value: {
+			dbStorage: { getItem: () => null, setItem: () => undefined },
+			getWindowType: () => 'browser', sendToParent,
+		} });
+		taskService.replaceAll([task({ id: 'edit-me', title: '检查发布内容' })]);
+		await mount();
+		root!.querySelector<HTMLButtonElement>('.sticky-task__open')!.click();
+		await nextTick();
+		root!.querySelector<HTMLButtonElement>('.sticky-detail__edit-main')!.click();
+		expect(sendToParent).toHaveBeenCalledWith('jianyue:open-task', 'edit-me');
+	});
+
+	it('点任务进入完整详情，返回后保留清单滚动位置', async () => {
+		taskService.replaceAll([
+			task({ id: 'parent', title: '交付方案', description: '**重点**：核对验收范围。', childOrder: ['child'] }),
+			task({ id: 'child', title: '核对资料', parentTaskId: 'parent' }),
+		]);
+		await mount();
+		const list = root!.querySelector<HTMLElement>('.sticky-body')!;
+		list.scrollTop = 75;
+		root!.querySelector<HTMLButtonElement>('.sticky-task__open')!.click();
+		await nextTick();
+		expect(list.style.display).toBe('none');
+		expect(root!.querySelector('.sticky-detail strong')?.textContent).toBe('重点');
+		expect(root!.querySelector('.sticky-detail')?.textContent).toContain('核对资料');
+		root!.querySelector<HTMLButtonElement>('.sticky-detail__close')!.click();
+		await nextTick();
+		expect(list.style.display).not.toBe('none');
+		expect(list.scrollTop).toBe(75);
+	});
+
+	it('在详情里完成子任务并同步主清单进度', async () => {
+		taskService.replaceAll([
+			task({ id: 'parent', title: '交付方案', childOrder: ['child'] }),
+			task({ id: 'child', title: '核对资料', parentTaskId: 'parent' }),
+		]);
+		await mount();
+		root!.querySelector<HTMLButtonElement>('.sticky-task__open')!.click();
+		await nextTick();
+		root!.querySelector<HTMLButtonElement>('[aria-label="完成 核对资料"]')!.click();
+		await nextTick();
+		expect(taskService.getById('child')?.status).toBe('done');
+		root!.querySelector<HTMLButtonElement>('.sticky-detail__close')!.click();
+		await nextTick();
+		expect(root!.querySelector('.sticky-task')?.textContent).toContain('1/1');
+	});
+
+	it('从父任务进入子任务描述，再返回父任务', async () => {
+		taskService.replaceAll([
+			task({ id: 'parent', title: '交付方案', childOrder: ['child'] }),
+			task({ id: 'child', title: '核对资料', description: '检查合同附件', parentTaskId: 'parent' }),
+		]);
+		await mount();
+		root!.querySelector<HTMLButtonElement>('.sticky-task__open')!.click();
+		await nextTick();
+		root!.querySelector<HTMLButtonElement>('.sticky-detail__subtask-open')!.click();
+		await nextTick();
+		expect(root!.querySelector('.sticky-detail__desc')?.textContent).toContain('检查合同附件');
+		root!.querySelector<HTMLButtonElement>('.sticky-detail__close')!.click();
+		await nextTick();
+		expect(root!.querySelector('.sticky-detail__title')?.textContent).toContain('交付方案');
+	});
+
+	it('沿三级路径进入任务，并在二级详情快速新增三级任务', async () => {
+		taskService.replaceAll([
+			task({ id: 'root', title: '发布网站' }),
+			task({ id: 'second', title: '准备内容', parentTaskId: 'root' }),
+			task({ id: 'third', title: '校对文案', parentTaskId: 'second' }),
+		]);
+		await mount();
+		root!.querySelector<HTMLButtonElement>('.sticky-task__open')!.click();
+		await nextTick();
+		root!.querySelector<HTMLButtonElement>('.sticky-detail__subtask-open')!.click();
+		await nextTick();
+		expect(root!.querySelector('.sticky-detail__breadcrumb')?.textContent).toContain('发布网站');
+		expect(root!.querySelector('.sticky-detail__subtask-list')?.textContent).toContain('校对文案');
+		const input = root!.querySelector<HTMLInputElement>('.sticky-detail__add-input')!;
+		input.value = '检查链接';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await nextTick();
+		root!.querySelector<HTMLButtonElement>('.sticky-detail__add-button')!.click();
+		await nextTick();
+		expect(taskService.getChildTasks('second').map((child) => child.title)).toContain('检查链接');
+		root!.querySelectorAll<HTMLButtonElement>('.sticky-detail__subtask-open')[0]!.click();
+		await nextTick();
+		expect(root!.querySelector('.sticky-detail__add-input')).toBeNull();
+	});
+
+	it('shows when quick creation reopens a completed task', async () => {
+		window.sessionStorage.setItem('jianyue.sticky.init', JSON.stringify({
+			type: 'sticky-note', source: { sourceKind: 'current', title: '全部', view: 'list', section: 'inbox', filter: { showCompleted: true }, updatedAt: 1 },
+		}));
+		taskService.replaceAll([task({ id: 'root', title: '已完成任务', status: 'done' })]);
+		await mount();
+		root!.querySelector<HTMLButtonElement>('.sticky-task__open')!.click();
+		await nextTick();
+		const input = root!.querySelector<HTMLInputElement>('.sticky-detail__add-input')!;
+		input.value = '追加检查';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await nextTick();
+		root!.querySelector<HTMLButtonElement>('.sticky-detail__add-button')!.click();
+		await nextTick();
+		expect(root!.querySelector('[role="status"]')?.textContent).toContain('已恢复上级任务');
+	});
+
+	it('子任务排序控件仅在明确进入调整顺序模式时显示', async () => {
+		taskService.replaceAll([
+			task({ id: 'parent', childOrder: ['child', 'another'] }),
+			task({ id: 'child', parentTaskId: 'parent' }),
+			task({ id: 'another', parentTaskId: 'parent' }),
+		]);
+		await mount();
+		root!.querySelector<HTMLButtonElement>('.sticky-task__open')!.click();
+		await nextTick();
+		expect(root!.querySelector('[data-task-order-id="child"]')).toBeNull();
+		root!.querySelector<HTMLButtonElement>('[aria-label="调整子任务顺序"]')!.click();
+		await nextTick();
+		expect(root!.querySelector('[data-task-order-id="child"]')).not.toBeNull();
+		root!.querySelector<HTMLButtonElement>('[aria-label="完成子任务排序"]')!.click();
+		await nextTick();
+		expect(root!.querySelector('[data-task-order-id="child"]')).toBeNull();
+	});
+
+	it('详情保留开始任务和改回待办的状态操作', async () => {
+		taskService.replaceAll([task({ id: 'focus-task', title: '准备汇报' })]);
+		await mount();
+		root!.querySelector<HTMLButtonElement>('.sticky-task__open')!.click();
+		await nextTick();
+		root!.querySelector<HTMLButtonElement>('[aria-label="开始任务"]')!.click();
+		await nextTick();
+		expect(taskService.getById('focus-task')?.status).toBe('doing');
+		root!.querySelector<HTMLButtonElement>('[aria-label="改为待办"]')!.click();
+		await nextTick();
+		expect(taskService.getById('focus-task')?.status).toBe('todo');
+	});
+
+	it('清单完成任务后提供撤销入口', async () => {
+		taskService.replaceAll([task({ id: 'quick-task', title: '核对资料' })]);
+		await mount();
+		root!.querySelector<HTMLButtonElement>('.sticky-task__check')!.click();
+		await nextTick();
+		expect(taskService.getById('quick-task')?.status).toBe('done');
+		expect(root!.querySelector('.sticky-task')).toBeNull();
+		root!.querySelector<HTMLButtonElement>('[aria-label="撤销完成 核对资料"]')!.click();
+		await nextTick();
+		expect(taskService.getById('quick-task')?.status).toBe('todo');
+		expect(root!.querySelector('.sticky-task')).not.toBeNull();
+	});
+
+	it('撤销完成会恢复任务原来的进行中状态', async () => {
+		taskService.replaceAll([task({ id: 'doing-task', title: '编写实现', status: 'doing' })]);
+		await mount();
+		root!.querySelector<HTMLButtonElement>('.sticky-task__check')!.click();
+		await nextTick();
+		root!.querySelector<HTMLButtonElement>('[aria-label="撤销完成 编写实现"]')!.click();
+		await nextTick();
+		expect(taskService.getById('doing-task')?.status).toBe('doing');
+	});
+
+	it('便签详情可调整共享子任务顺序', async () => {
+		Object.defineProperty(window, 'utools', { configurable: true, value: { dbStorage: { getItem: () => null, setItem: () => undefined } } });
+		taskService.replaceAll([task({ id: 'parent', childOrder: ['a', 'b'] }), task({ id: 'a', parentTaskId: 'parent' }), task({ id: 'b', parentTaskId: 'parent' })]);
+		root = document.createElement('div');
+		document.body.append(root);
+		app = createApp(StickyNoteWindow);
+		app.mount(root);
+		await nextTick();
+		root.querySelector<HTMLButtonElement>('.sticky-task__open')!.click();
+		await nextTick();
+		root.querySelector<HTMLButtonElement>('[aria-label="调整子任务顺序"]')!.click();
+		await nextTick();
+		const control = root.querySelector('[data-task-order-id="b"]');
+		expect(control).not.toBeNull();
+		control?.querySelector<HTMLButtonElement>('[title="上移"]')?.click();
+		await nextTick();
+		expect(taskService.getChildTasks('parent').map((child) => child.id)).toEqual(['b', 'a']);
+	});
+
 	afterEach(() => {
+		window.sessionStorage.removeItem('jianyue.sticky.init');
 		app?.unmount();
 		root?.remove();
 		app = null;

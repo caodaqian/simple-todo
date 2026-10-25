@@ -9,6 +9,7 @@ import type {
 import { createDocumentStore, type DocumentRecord, type DocumentStore } from './documentStore';
 import { STORAGE_KEYS } from './storageKeys';
 import { taskService } from './taskService';
+import { getOrderedChildren } from './taskOrderService';
 
 interface UtoolsDbStorage {
 	getItem(key: string): unknown;
@@ -40,23 +41,36 @@ const cloneSubtasks = (subtasks: Subtask[] = []): Subtask[] =>
 	subtasks.map((s) => ({ ...s }));
 
 const cloneChildTasks = (children: TaskTemplateChild[] = []): TaskTemplateChild[] =>
-	children.map((child) => ({ ...child, tags: [...child.tags] }));
+	children.map((child) => ({ ...child, tags: [...child.tags], ...(child.children ? { children: cloneChildTasks(child.children) } : {}) }));
 
 const isPriority = (value: unknown): value is TaskTemplateChild['priority'] =>
 	value === 'low' || value === 'medium' || value === 'high' || value === 'urgent';
 
-const toChildTask = (value: unknown, defaults: Pick<TaskTemplateChild, 'priority' | 'tags' | 'group'>): TaskTemplateChild | null => {
+const toChildTask = (value: unknown, defaults: Pick<TaskTemplateChild, 'priority' | 'tags' | 'group'>, depth = 2): TaskTemplateChild | null => {
 	if (!isObjectRecord(value) || typeof value.title !== 'string' || !value.title.trim()) return null;
 	if (value.priority !== undefined && !isPriority(value.priority)) return null;
 	if (value.tags !== undefined && (!Array.isArray(value.tags) || value.tags.some((tag) => typeof tag !== 'string'))) return null;
 	if (value.group !== undefined && typeof value.group !== 'string') return null;
 	if (value.description !== undefined && typeof value.description !== 'string') return null;
+	if (value.children !== undefined && (!Array.isArray(value.children) || depth >= 3)) return null;
+	const childDefaults = {
+		priority: value.priority ?? defaults.priority,
+		tags: value.tags === undefined ? [...defaults.tags] : [...value.tags],
+		group: value.group ?? defaults.group,
+	};
+	const children: TaskTemplateChild[] = [];
+	for (const child of (value.children ?? []) as unknown[]) {
+		const normalized = toChildTask(child, childDefaults, depth + 1);
+		if (!normalized) return null;
+		children.push(normalized);
+	}
 	return {
 		title: value.title.trim(),
 		priority: value.priority ?? defaults.priority,
 		tags: value.tags === undefined ? [...defaults.tags] : [...value.tags],
 		group: value.group ?? defaults.group,
 		description: value.description ?? '',
+		...(value.children !== undefined ? { children } : {}),
 	};
 };
 
@@ -391,7 +405,7 @@ class TemplateService {
 		return true;
 	}
 
-	buildDraft(templateId: string): { task: CreateTaskInput; children: CreateTaskInput[] } {
+	buildDraft(templateId: string): { task: CreateTaskInput; children: Array<CreateTaskInput & { children?: CreateTaskInput[] }> } {
 		const template = this.getById(templateId);
 		if (!template) throw new Error(`未找到模板: ${templateId}`);
 		const task: CreateTaskInput = {
@@ -414,11 +428,17 @@ class TemplateService {
 				group: child.group,
 				description: child.description,
 				subtasks: [],
+				...(child.children ? { children: child.children.map((grandchild) => ({
+					title: grandchild.title, status: 'todo' as const, priority: grandchild.priority,
+					tags: [...grandchild.tags], group: grandchild.group, description: grandchild.description, subtasks: [],
+				})) } : {}),
 			})),
 		};
 	}
 
 	createFromTask(name: string, task: Task, children: Task[], dateRule?: TaskTemplateDateRule): TaskTemplate {
+		const all = [task, ...children];
+		const orderedChildren = getOrderedChildren(task.id, all);
 		return this.create({
 			name,
 			title: task.title,
@@ -426,12 +446,16 @@ class TemplateService {
 			tags: [...task.tags],
 			group: task.group,
 			description: task.description,
-			childTasks: children.map((child) => ({
+			childTasks: orderedChildren.map((child) => ({
 				title: child.title,
 				priority: child.priority,
 				tags: [...child.tags],
 				group: child.group,
 				description: child.description,
+				...(getOrderedChildren(child.id, all).length > 0 ? { children: getOrderedChildren(child.id, all).map((grandchild) => ({
+					title: grandchild.title, priority: grandchild.priority, tags: [...grandchild.tags],
+					group: grandchild.group, description: grandchild.description,
+				})) } : {}),
 			})),
 			...(task.reminderOffset === undefined ? {} : { reminderOffset: task.reminderOffset }),
 			...(task.repeat === undefined ? {} : { repeat: { ...task.repeat } }),
@@ -464,12 +488,15 @@ class TemplateService {
 		}
 		const task = taskService.create(input);
 		for (const child of draft.children) {
-			taskService.create({
+			const createdChild = taskService.create({
 				...child,
 				status: 'todo',
 				subtasks: [],
 				parentTaskId: task.id,
 			});
+			for (const grandchild of child.children ?? []) {
+				taskService.create({ ...grandchild, parentTaskId: createdChild.id });
+			}
 		}
 		return task;
 	}

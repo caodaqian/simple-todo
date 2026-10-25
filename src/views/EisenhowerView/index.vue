@@ -53,6 +53,7 @@ import type { SaveTaskInput, Task, TaskSearchFilter, TaskSortConfig } from '../.
         { ...props.filter },
         props.sort ?? DEFAULT_TASK_SORT_CONFIG,
       ),
+      props.tasks,
     ),
   );
 
@@ -123,8 +124,9 @@ import type { SaveTaskInput, Task, TaskSearchFilter, TaskSortConfig } from '../.
 
           <div class="quadrant-cards">
             <TaskCard v-for="task in quadrants[quad.key]" :key="task.id" :task="task" variant="tile"
-              priority-display="none" :show-status-toggle="false" :depth="getTaskDepth(task)"
-              :parent-title="getParentTitle(task)" @click="handleOpenEdit">
+              :order-tasks="tasks" :order-visible="quadrants[quad.key]" :order-scope="`quadrant:${quad.key}`" @reordered="handleSaved"
+              priority-display="none" :show-status-toggle="false" :depth="0"
+              :parent-title="getParentTitle(task)" @click="handleOpenEdit" @open-ancestor="handleOpenEdit">
               <template #actions="{ task: t }">
                 <PomodoroStartButton :task="t" />
                 <TaskQuickActions :task="t" @cycle-status="quickActions.cycleStatus"

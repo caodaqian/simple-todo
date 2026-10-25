@@ -28,6 +28,14 @@ const makeSource = (overrides: Partial<StickyNoteSource> = {}): StickyNoteSource
 });
 
 describe('buildStickyTaskGroups', () => {
+	it('uses shared manual order in both flattened rows and detail children', () => {
+		const parent = { ...makeTask({ id: 'parent' }), childOrder: ['b', 'a'] };
+		const tasks = [parent, makeTask({ id: 'a', parentTaskId: 'parent', createdAt: 1 }), makeTask({ id: 'b', parentTaskId: 'parent', createdAt: 2 })];
+		const groups = buildStickyTaskGroups(tasks, makeSource({ sort: [{ field: 'createdAt', order: 'asc' }] }));
+		expect(groups[0]!.tasks.map((item) => item.task.id)).toEqual(['parent', 'b', 'a']);
+		expect(groups[0]!.tasks[0]!.children.map((item) => item.task.id)).toEqual(['b', 'a']);
+	});
+
 	it('orders list tasks by parent then child and counts direct child tasks', () => {
 		const tasks = [makeTask({
 			id: 'child-done',
@@ -45,6 +53,7 @@ describe('buildStickyTaskGroups', () => {
 		}), makeTask({
 			id: 'child-todo',
 			title: '待办子任务',
+			createdAt: 0,
 			parentTaskId: 'parent',
 		})];
 
@@ -70,7 +79,7 @@ describe('buildStickyTaskGroups', () => {
 
 		const orphan = groups[0]!.tasks[3]!;
 		expect(orphan.depth).toBe(1);
-		expect(orphan.parentTitle).toBeUndefined();
+		expect(orphan.parentTitle).toBe('原父任务已不存在');
 	});
 
 	it('adds parent title to child items in non-list groups while grouping by own fields', () => {
@@ -83,6 +92,15 @@ describe('buildStickyTaskGroups', () => {
 		expect(groups[1]!.tasks[0]!.task.id).toBe('child');
 		expect(groups[1]!.tasks[0]!.parentTitle).toBe('父任务');
 		expect(groups[1]!.tasks[0]!.depth).toBe(1);
+	});
+
+	it('shows both ancestor titles for a third-level task in a flat board group', () => {
+		const groups = buildStickyTaskGroups([
+			makeTask({ id: 'root', title: '发布网站', status: 'todo' }),
+			makeTask({ id: 'second', title: '准备内容', parentTaskId: 'root', status: 'todo' }),
+			makeTask({ id: 'third', title: '校对文案', parentTaskId: 'second', status: 'doing' }),
+		], makeSource({ view: 'kanban' }));
+		expect(groups.find((group) => group.key === 'doing')?.tasks[0]?.parentTitle).toBe('发布网站 › 准备内容');
 	});
 
 	it('groups kanban tasks by status', () => {

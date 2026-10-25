@@ -7,6 +7,115 @@ import TaskEditor from './TaskEditor.vue';
 
 const mounts: Array<() => void> = [];
 
+describe('TaskEditor three-level navigation', () => {
+	it('shows the child input without a third-level hint for a root task', async () => {
+		const root = taskService.create({ title: '一级任务', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		taskService.addSubtask(root.id, '二级任务');
+		const editor = await mountEditor(taskService.getById(root.id)!);
+		expect(editor.querySelector('.subtask-create-panel')).not.toBeNull();
+		expect(editor.querySelector('.subtask-context-hint')).toBeNull();
+	});
+	it('marks an orphaned task for repair and prevents adding deeper children', async () => {
+		const orphan: Task = {
+			id: 'orphan', title: '遗留任务', status: 'todo', priority: 'medium', tags: [], group: '',
+			description: '', subtasks: [], createdAt: 1, updatedAt: 1, parentTaskId: 'missing',
+		};
+		taskService.replaceAll([orphan]);
+		const editor = await mountEditor(orphan);
+		expect(editor.textContent).toContain('层级待整理');
+		expect(editor.querySelector('.subtask-create-panel')).toBeNull();
+	});
+	it('moves a subtree to another valid parent and omits targets that would exceed three levels', async () => {
+		const rootA = taskService.create({ title: '项目 A', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		const rootB = taskService.create({ title: '项目 B', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		const secondA = taskService.addSubtask(rootA.id, '阶段')!;
+		taskService.addSubtask(secondA.id, '执行项');
+		const secondB = taskService.addSubtask(rootB.id, '其他阶段')!;
+		const confirmMove = vi.spyOn(window, 'confirm').mockReturnValue(true);
+		const editor = await mountEditor(taskService.getById(secondA.id)!);
+		const select = editor.querySelector<HTMLSelectElement>('.task-parent-select')!;
+		expect(Array.from(select.options).map((option) => option.value)).not.toContain(secondB.id);
+		select.value = rootB.id;
+		select.dispatchEvent(new Event('change', { bubbles: true }));
+		await nextTick();
+		expect(confirmMove).toHaveBeenCalledWith(expect.stringContaining('1 项下级任务'));
+		expect(taskService.getById(secondA.id)?.parentTaskId).toBe(rootB.id);
+		expect(editor.querySelector('.task-path')?.textContent).toContain('项目 B');
+	});
+	it('applies a nested template to an existing task without losing its grandchild', async () => {
+		const root = taskService.create({ title: '原任务', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		templateService.create({
+			name: '发布流程', title: '发布网站', priority: 'medium',
+			childTasks: [{ title: '准备内容', priority: 'medium', tags: [], group: '', description: '',
+				children: [{ title: '校对文案', priority: 'medium', tags: [], group: '', description: '' }] }],
+		});
+		const editor = await mountEditor(root);
+		editor.querySelector<HTMLButtonElement>('[data-testid="template-menu-trigger"]')!.click();
+		await nextTick();
+		const apply = Array.from(editor.querySelectorAll<HTMLButtonElement>('[data-testid="template-menu"] button'))
+			.find((button) => button.textContent?.trim() === '套用模板')!;
+		apply.click();
+		await nextTick();
+		const second = taskService.getChildTasks(root.id)[0]!;
+		expect(taskService.getChildTasks(second.id).map((task) => task.title)).toEqual(['校对文案']);
+	});
+	it('creates all three levels when applying a template to a new task draft', async () => {
+		templateService.create({
+			name: '发布流程', title: '发布网站', priority: 'medium',
+			childTasks: [{ title: '准备内容', priority: 'medium', tags: [], group: '', description: '',
+				children: [{ title: '校对文案', priority: 'medium', tags: [], group: '', description: '' }] }],
+		});
+		const editor = await mountEditor();
+		editor.querySelector<HTMLButtonElement>('[data-testid="template-menu-trigger"]')!.click();
+		await nextTick();
+		Array.from(editor.querySelectorAll<HTMLButtonElement>('[data-testid="template-menu"] button'))
+			.find((button) => button.textContent?.trim() === '套用模板')!.click();
+		await nextTick();
+		Array.from(editor.querySelectorAll<HTMLButtonElement>('button'))
+			.find((button) => button.textContent?.trim() === '创建任务')!.click();
+		await nextTick();
+		const root = taskService.getAll().find((task) => task.title === '发布网站')!;
+		const second = taskService.getChildTasks(root.id)[0]!;
+		expect(taskService.getChildTasks(second.id).map((task) => task.title)).toEqual(['校对文案']);
+	});
+	it('lets a second-level task create a third-level task and shows its full path', async () => {
+		const root = taskService.create({ title: '发布网站', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		const second = taskService.addSubtask(root.id, '准备内容')!;
+		const editor = await mountEditor(taskService.getById(second.id)!);
+		expect(editor.querySelector('.task-path')?.textContent).toContain('发布网站');
+		expect(editor.querySelector('.subtask-create-panel')).not.toBeNull();
+		const input = editor.querySelector<HTMLInputElement>('.subtask-create-panel input')!;
+		input.value = '校对文案';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		editor.querySelector<HTMLButtonElement>('.subtask-create-panel .smart-input-submit')!.click();
+		await nextTick();
+		expect(taskService.getChildTasks(second.id).map((task) => task.title)).toEqual(['校对文案']);
+	});
+	it('explains that adding work reopened a completed parent', async () => {
+		const root = taskService.create({ title: '已完成任务', status: 'done', priority: 'medium', tags: [], group: '', description: '' });
+		const editor = await mountEditor(root);
+		const input = editor.querySelector<HTMLInputElement>('.subtask-create-panel input')!;
+		input.value = '追加检查';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await nextTick();
+		editor.querySelector<HTMLButtonElement>('.subtask-create-panel .smart-input-submit')!.click();
+		await nextTick();
+		expect(editor.querySelector('[role="status"]')?.textContent).toContain('已恢复上级任务');
+		expect(taskService.getById(root.id)?.status).toBe('doing');
+	});
+
+	it('does not offer a child-create action at level three', async () => {
+		const root = taskService.create({ title: '发布网站', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		const second = taskService.addSubtask(root.id, '准备内容')!;
+		const third = taskService.addSubtask(second.id, '校对文案')!;
+		const editor = await mountEditor(taskService.getById(third.id)!);
+		expect(editor.querySelector('.task-path')?.textContent).toContain('发布网站');
+		expect(editor.querySelector('.subtask-create-panel')).toBeNull();
+		expect(editor.textContent).toContain('新增同级任务');
+	});
+});
+
+
 const mountEditor = async (task?: Task, onUpdateModelValue?: (value: boolean) => void): Promise<HTMLElement> => {
 	const root = document.createElement('div');
 	document.body.append(root);

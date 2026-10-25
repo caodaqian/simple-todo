@@ -47,6 +47,7 @@ import type { CreateTaskInput, Task, TaskSearchFilter, TaskSortConfig } from '..
   const filteredTasks = computed(() =>
     taskService.getTasksInParentOrder(
       searchAndSortTasks(props.tasks, { ...props.filter }, props.sort ?? DEFAULT_TASK_SORT_CONFIG),
+      props.tasks,
     ),
   );
 
@@ -190,8 +191,9 @@ import type { CreateTaskInput, Task, TaskSearchFilter, TaskSortConfig } from '..
         </div>
         <div v-if="selectedTasks.length > 0" class="day-task-list">
           <TaskCard v-for="task in selectedTasks" :key="task.id" :task="task" variant="day" priority-display="dot"
-            :show-status-toggle="false" :depth="getTaskDepth(task)" :parent-title="getParentTitle(task)"
-            @click="handleOpenEdit">
+            :order-tasks="tasks" :order-visible="selectedTasks" :order-scope="`calendar:${selectedDateKey}`" @reordered="handleSaved"
+            :show-status-toggle="false" :depth="0" :parent-title="getParentTitle(task)"
+            @click="handleOpenEdit" @open-ancestor="handleOpenEdit">
             <template #actions="{ task: t }">
               <PomodoroStartButton :task="t" />
               <TaskQuickActions :task="t" @cycle-status="cycleStatus" @set-priority="setPriority"

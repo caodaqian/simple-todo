@@ -2,7 +2,9 @@ import type { StickyNoteSource, StickyTaskGroup, StickyTaskItem } from '../types
 import type { Task, TaskPriority, TaskSortInput, TaskStatus } from '../types/task';
 import { getTaskStart } from '../types/task';
 import { DEFAULT_TASK_SORT_CONFIG } from './filterUtils';
-import { searchAndSortTasks, sortTasks } from './searchService';
+import { searchAndSortTasks } from './searchService';
+import { getOrderedChildren, orderTasksByParent as orderByParent } from './taskOrderService';
+import { getTaskPath } from './taskHierarchy';
 
 const statusOrder: TaskStatus[] = ['todo', 'doing', 'done'];
 const statusLabels: Record<TaskStatus, string> = {
@@ -19,6 +21,7 @@ const priorityGroups: Array<{ key: TaskPriority; title: string }> = [
 ];
 
 interface StickyProjectionContext {
+	tasks: Task[];
 	taskById: Map<string, Task>;
 	childrenByParentId: Map<string, Task[]>;
 }
@@ -31,10 +34,10 @@ const createStickyProjectionContext = (tasks: Task[], sort: TaskSortInput): Stic
 		if (!task.parentTaskId) continue;
 		const children = childrenByParentId.get(task.parentTaskId) ?? [];
 		children.push(task);
-		childrenByParentId.set(task.parentTaskId, sortTasks(children, sort));
+		childrenByParentId.set(task.parentTaskId, getOrderedChildren(task.parentTaskId, tasks));
 	}
 
-	return { taskById, childrenByParentId };
+	return { tasks, taskById, childrenByParentId };
 };
 
 const getTaskDepth = (task: Task, context: StickyProjectionContext): number => {
@@ -56,7 +59,9 @@ const toStickyTaskItem = (task: Task, context: StickyProjectionContext, visited 
 	const children = visited.has(task.id)
 		? []
 		: directChildren.map((child) => toStickyTaskItem(child, context, new Set([...visited, task.id])));
-	const parentTitle = task.parentTaskId ? context.taskById.get(task.parentTaskId)?.title : undefined;
+	const ancestorTitles = getTaskPath(task.id, context.tasks).slice(0, -1).map((ancestor) => ancestor.title);
+	const parentTitle = ancestorTitles.length > 0 ? ancestorTitles.join(' › ')
+		: task.parentTaskId ? '原父任务已不存在' : undefined;
 
 	return {
 		task,
@@ -68,37 +73,7 @@ const toStickyTaskItem = (task: Task, context: StickyProjectionContext, visited 
 	};
 };
 
-const orderTasksByParent = (tasks: Task[]): Task[] => {
-	const taskIds = new Set(tasks.map((task) => task.id));
-	const childTasksByParent = new Map<string, Task[]>();
-	const appendedIds = new Set<string>();
-	const ordered: Task[] = [];
-
-	for (const task of tasks) {
-		if (!task.parentTaskId) continue;
-		const siblings = childTasksByParent.get(task.parentTaskId) ?? [];
-		siblings.push(task);
-		childTasksByParent.set(task.parentTaskId, siblings);
-	}
-
-	for (const task of tasks) {
-		if (task.parentTaskId) continue;
-		ordered.push(task);
-		appendedIds.add(task.id);
-		for (const child of childTasksByParent.get(task.id) ?? []) {
-			ordered.push(child);
-			appendedIds.add(child.id);
-		}
-	}
-
-	for (const task of tasks) {
-		if (!task.parentTaskId || appendedIds.has(task.id) || taskIds.has(task.parentTaskId)) continue;
-		ordered.push(task);
-		appendedIds.add(task.id);
-	}
-
-	return ordered;
-};
+const orderTasksByParent = (tasks: Task[], context: StickyProjectionContext): Task[] => orderByParent(tasks, [...context.taskById.values()]);
 
 const compactEmptyGroups = (groups: StickyTaskGroup[]): StickyTaskGroup[] => {
 	return groups.filter((group) => group.tasks.length > 0);
@@ -115,19 +90,19 @@ const formatDateGroup = (timestamp: number): string => {
 const buildListGroups = (tasks: Task[], source: StickyNoteSource, context: StickyProjectionContext): StickyTaskGroup[] => ([{
 	key: 'list',
 	title: source.title,
-	tasks: orderTasksByParent(tasks).map((task) => toStickyTaskItem(task, context)),
+	tasks: orderTasksByParent(tasks, context).map((task) => toStickyTaskItem(task, context)),
 }]);
 
 const buildKanbanGroups = (tasks: Task[], context: StickyProjectionContext): StickyTaskGroup[] => compactEmptyGroups(statusOrder.map((status) => ({
 	key: status,
 	title: statusLabels[status],
-	tasks: orderTasksByParent(tasks.filter((task) => task.status === status)).map((task) => toStickyTaskItem(task, context)),
+	tasks: orderTasksByParent(tasks.filter((task) => task.status === status), context).map((task) => toStickyTaskItem(task, context)),
 })));
 
 const buildEisenhowerGroups = (tasks: Task[], context: StickyProjectionContext): StickyTaskGroup[] => compactEmptyGroups(priorityGroups.map((group) => ({
 	key: group.key,
 	title: group.title,
-	tasks: orderTasksByParent(tasks.filter((task) => task.priority === group.key)).map((task) => toStickyTaskItem(task, context)),
+	tasks: orderTasksByParent(tasks.filter((task) => task.priority === group.key), context).map((task) => toStickyTaskItem(task, context)),
 })));
 
 const buildCalendarGroups = (tasks: Task[], context: StickyProjectionContext): StickyTaskGroup[] => {
@@ -141,7 +116,7 @@ const buildCalendarGroups = (tasks: Task[], context: StickyProjectionContext): S
 	return [...groups.entries()].map(([title, items]) => ({
 		key: title,
 		title,
-		tasks: orderTasksByParent(items.map((item) => item.task)).map((task) => toStickyTaskItem(task, context)),
+		tasks: orderTasksByParent(items.map((item) => item.task), context).map((task) => toStickyTaskItem(task, context)),
 	}));
 };
 

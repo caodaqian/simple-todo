@@ -149,6 +149,10 @@ if (ipcRenderer) {
   ipcRenderer.on('jianyue:tasks-changed', function () {
     notifyTasksChanged()
   })
+  ipcRenderer.on('jianyue:open-task', function (_event, taskId) {
+    if (typeof taskId !== 'string' || !taskId) return
+    window.dispatchEvent(new CustomEvent('jianyue:open-task', { detail: taskId }))
+  })
 }
 
 // Wrap a write-tool so it notifies the renderer on success.

@@ -125,6 +125,10 @@ describe('repeatService', () => {
 	});
 
 	describe('buildNextInstance', () => {
+		it('does not retain child ids from the previous parent instance', () => {
+			const task = { ...makeTask({ status: 'done' }), childOrder: ['old-child'] };
+			expect(buildNextInstance(task, 2000).childOrder).toBeUndefined();
+		});
 		it('creates new todo task with advanced dueDate and incremented generatedCount', () => {
 			const t = makeTask({ status: 'done' });
 			const next = buildNextInstance(t, 2000);

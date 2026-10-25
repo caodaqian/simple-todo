@@ -1,11 +1,13 @@
 <script setup lang="ts">
   import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+  import SubtaskOrderControl from './SubtaskOrderControl.vue';
 import { useCompletionBlockedModal } from '../composables/useCompletionBlockedModal';
 import { useImeGuard } from '../composables/useImeGuard';
 import { getNextTaskStatus } from '../composables/useTaskQuickActions';
 import { buildMarkdownLink, isSingleHttpUrl } from '../services/linkPasteService';
 import { renderMarkdown } from '../services/markdownService';
 import { taskService, type AddSubtaskOverrides } from '../services/taskService';
+import { assertValidTaskParent, getDescendantIds, getTaskPath, MAX_TASK_LEVEL } from '../services/taskHierarchy';
 import { templateService } from '../services/templateService';
 import type { CreateTaskInput, RepeatRule, SaveTaskInput, Task, TaskPriority, TaskStatus, TaskTemplate, TaskTemplateDateRule } from '../types/task';
 import { getTaskDeadline, getTaskStart, normalizeAllDayDateRange, normalizeDateRange } from '../types/task';
@@ -75,7 +77,9 @@ import TaskQuickActions from './TaskQuickActions.vue';
   const currentTask = ref<Task | null>(null);
   const parentTask = ref<Task | null>(null);
   const subtasks = ref<Task[]>([]);
+  const draftNestedChildren = new Map<string, CreateTaskInput[]>();
   const errorMessage = ref('');
+  const statusMessage = ref('');
   const templateSaveVisible = ref(false);
   const templateNameDraft = ref('');
   const templateDateType = ref<TaskTemplateDateRule['type']>('none');
@@ -125,7 +129,50 @@ import TaskQuickActions from './TaskQuickActions.vue';
   }
 
   const isEditMode = computed(() => !!currentTask.value);
-  const isChildTask = computed(() => !!currentTask.value?.parentTaskId);
+  const taskPath = computed(() => currentTask.value ? getTaskPath(currentTask.value.id, taskService.getAll()) : []);
+  const hasHierarchyIssue = computed(() => !!currentTask.value &&
+    (taskPath.value.length > MAX_TASK_LEVEL || !!taskPath.value[0]?.parentTaskId));
+  const canAddSubtask = computed(() => !currentTask.value || (!hasHierarchyIssue.value && taskPath.value.length < MAX_TASK_LEVEL));
+  const moveCandidates = computed(() => {
+    const current = currentTask.value;
+    if (!current) return [];
+    const tasks = taskService.getAll();
+    const descendants = getDescendantIds(current.id, tasks);
+    return tasks.filter((candidate) => candidate.id !== current.id && !descendants.has(candidate.id))
+      .filter((candidate) => {
+        try { assertValidTaskParent(tasks, current.id, candidate.id); return true; }
+        catch { return false; }
+      }).map((candidate) => ({
+        id: candidate.id,
+        label: getTaskPath(candidate.id, tasks).map((ancestor) => ancestor.title).join(' › '),
+      }));
+  });
+
+  const moveTaskToParent = (event: Event): void => {
+    const current = currentTask.value;
+    if (!current) return;
+    const parentTaskId = (event.target as HTMLSelectElement).value || undefined;
+    const tasks = taskService.getAll();
+    const before = getTaskPath(current.id, tasks).map((task) => task.title).join(' › ');
+    const after = parentTaskId
+      ? `${getTaskPath(parentTaskId, tasks).map((task) => task.title).join(' › ')} › ${current.title}`
+      : current.title;
+    const descendants = getDescendantIds(current.id, tasks).size;
+    if (!window.confirm(`将“${before}”移动到“${after}”？${descendants ? `将同时移动 ${descendants} 项下级任务。` : ''}`)) {
+      (event.target as HTMLSelectElement).value = current.parentTaskId ?? '';
+      return;
+    }
+    if (!prepareToLeave()) return;
+    try {
+      const updated = taskService.update(current.id, { parentTaskId });
+      if (!updated) throw new Error('移动任务失败');
+      resetForm(updated);
+      emit('saved', updated);
+    } catch (error) {
+      errorMessage.value = error instanceof Error ? error.message : '移动任务失败';
+      (event.target as HTMLSelectElement).value = current.parentTaskId ?? '';
+    }
+  };
   const quickActionTask = computed<Task>(() => currentTask.value ?? {
     id: 'draft',
     title: form.value.title,
@@ -138,6 +185,25 @@ import TaskQuickActions from './TaskQuickActions.vue';
     createdAt: 0,
     updatedAt: 0,
   });
+
+  const editorOrderParent = computed<Task>(() => ({ ...quickActionTask.value, childOrder: subtasks.value.map((task) => task.id) }));
+  const editorOrderChildren = computed(() => subtasks.value.map((task) => ({ ...task, parentTaskId: editorOrderParent.value.id })));
+  const editorOrderTasks = computed(() => [editorOrderParent.value, ...editorOrderChildren.value]);
+  const childProgress = (taskId: string): string => {
+    const children = taskService.getChildTasks(taskId);
+    return `${children.filter((child) => child.status === 'done').length}/${children.length}`;
+  };
+  const hasDirectChildren = (taskId: string): boolean => taskService.getChildTasks(taskId).length > 0;
+  const handleChildReordered = (ids: string[], parent: Task | null): void => {
+    if (parent) {
+      currentTask.value = parent;
+      subtasks.value = taskService.getChildTasks(parent.id);
+      emit('saved', parent);
+    } else {
+      const byId = new Map(subtasks.value.map((task) => [task.id, task]));
+      subtasks.value = ids.flatMap((id) => byId.has(id) ? [byId.get(id)!] : []);
+    }
+  };
 
   // ─── Markdown 实时预览（单区域切换 + 防抖） ────────────────
   // 编辑模式与预览模式共用同一区域：聚焦编辑、失焦后自动渲染预览。
@@ -331,6 +397,8 @@ import TaskQuickActions from './TaskQuickActions.vue';
     },
   );
 
+
+
   // ─── 截止时间显示与解析 ───────────────────────────────────
   const formatDateInput = (ts: number): string => {
     const d = new Date(ts);
@@ -385,7 +453,9 @@ import TaskQuickActions from './TaskQuickActions.vue';
       : templateDateType.value === 'fixed'
         ? { type: 'fixed', date: getTaskDeadline(task) ?? Date.now() }
         : { type: 'none' };
-    templateService.createFromTask(name, task, taskService.getChildTasks(task.id), dateRule);
+    const allTasks = taskService.getAll();
+    const descendantIds = getDescendantIds(task.id, allTasks);
+    templateService.createFromTask(name, task, allTasks.filter((child) => descendantIds.has(child.id)), dateRule);
     templateSaveVisible.value = false;
     templates.value = templateService.list();
   };
@@ -446,20 +516,26 @@ import TaskQuickActions from './TaskQuickActions.vue';
       const task = currentTask.value;
       if (task) {
         for (const child of draft.children) {
-          taskService.saveTask({
+          const savedChild = taskService.saveTask({
             ...child,
             status: 'todo',
             subtasks: [],
             parentTaskId: task.id,
           });
+          for (const grandchild of child.children ?? []) {
+            taskService.saveTask({ ...grandchild, parentTaskId: savedChild.id });
+          }
         }
         subtasks.value = taskService.getChildTasks(task.id);
       } else {
-        subtasks.value = draft.children.map((child) => makeLocalSubtask(child.title, {
-          priority: child.priority,
-          tags: [...child.tags],
-          group: child.group,
-        }, child.description));
+        draftNestedChildren.clear();
+        subtasks.value = draft.children.map((child) => {
+          const local = makeLocalSubtask(child.title, {
+            priority: child.priority, tags: [...child.tags], group: child.group,
+          }, child.description);
+          draftNestedChildren.set(local.id, child.children ?? []);
+          return local;
+        });
       }
       closeTemplateMenu();
       void nextTick(() => {
@@ -586,7 +662,10 @@ import TaskQuickActions from './TaskQuickActions.vue';
   };
 
   const updateDueInput = (boundary: 'start' | 'end', value: string): void => {
-    if (boundary === 'end' && !value) { clearDue(); return; }
+    if (boundary === 'end' && !value) {
+      clearDue();
+      return;
+    }
     if (boundary === 'start') startInputValue.value = value;
     else endInputValue.value = value;
     normalizeDueRange();
@@ -782,6 +861,8 @@ import TaskQuickActions from './TaskQuickActions.vue';
   const resetForm = (nextTask: Task | null | undefined = props.task): void => {
     const task = nextTask ?? null;
     currentTask.value = task;
+    statusMessage.value = '';
+    draftNestedChildren.clear();
     templateSaveVisible.value = false;
     templateNameDraft.value = '';
     closeTemplateMenu();
@@ -814,7 +895,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
         repeatUntilDate: repeat?.repeatUntil ? formatDateInput(repeat.repeatUntil) : '',
       };
       normalizeDueRange();
-      subtasks.value = task.parentTaskId ? [] : taskService.getChildTasks(task.id);
+      subtasks.value = taskService.getChildTasks(task.id);
     } else {
       parentTask.value = null;
       form.value = makeEmptyForm();
@@ -833,9 +914,13 @@ import TaskQuickActions from './TaskQuickActions.vue';
         form.value.tags = [...draft.task.tags];
         form.value.description = draft.task.description;
         form.value.reminderOffset = draft.task.reminderOffset ?? null;
-        subtasks.value = draft.children.map((child) => makeLocalSubtask(child.title, {
-          priority: child.priority, tags: [...child.tags], group: child.group,
-        }, child.description));
+        subtasks.value = draft.children.map((child) => {
+          const local = makeLocalSubtask(child.title, {
+            priority: child.priority, tags: [...child.tags], group: child.group,
+          }, child.description);
+          draftNestedChildren.set(local.id, child.children ?? []);
+          return local;
+        });
       } catch {
         errorMessage.value = '模板不存在或已被删除';
       }
@@ -848,7 +933,6 @@ import TaskQuickActions from './TaskQuickActions.vue';
     showGroupSuggest.value = false;
     errorMessage.value = '';
     lastFlushedSnapshot = formSnapshot();
-    // 重置描述预览：立即渲染一次，并回到预览模式
     flushDescRender();
     descEditing.value = false;
   };
@@ -931,18 +1015,25 @@ import TaskQuickActions from './TaskQuickActions.vue';
     const title = rawTitle.trim();
     if (!title) return;
     errorMessage.value = '';
-    if (isChildTask.value) return;
+    if (!canAddSubtask.value) return;
     const task = currentTask.value;
     if (!task) {
       subtasks.value = [...subtasks.value, makeLocalSubtask(title, overrides)];
       return;
     }
+    const wasCompleted = getTaskPath(task.id, taskService.getAll()).some((ancestor) => ancestor.status === 'done');
     const created = taskService.addSubtask(task.id, title, overrides);
     if (!created) {
       errorMessage.value = '新增子任务失败，请重试';
       return;
     }
     subtasks.value = taskService.getChildTasks(task.id);
+    const latest = taskService.getById(task.id);
+    if (latest) {
+      currentTask.value = latest;
+      form.value.status = latest.status;
+    }
+    statusMessage.value = wasCompleted ? '已恢复上级任务为进行中' : '';
     lastFlushedSnapshot = formSnapshot(); // 子任务已落库，避免误触发
     emit('saved', task);
   };
@@ -1016,7 +1107,9 @@ import TaskQuickActions from './TaskQuickActions.vue';
 
   const handleMainDelete = (): void => {
     const task = currentTask.value;
-    if (!task || !window.confirm(`确定删除“${task.title}”吗？`)) return;
+    if (!task) return;
+    const descendants = getDescendantIds(task.id, taskService.getAll()).size;
+    if (!window.confirm(`确定删除“${task.title}”吗？${descendants ? `将同时删除 ${descendants} 项下级任务。` : ''}`)) return;
     if (!taskService.delete(task.id)) {
       errorMessage.value = '删除任务失败，请重试';
       return;
@@ -1083,6 +1176,8 @@ import TaskQuickActions from './TaskQuickActions.vue';
       subtasks.value = subtasks.value.filter((item) => item.id !== subtaskId);
       return;
     }
+    const descendants = getDescendantIds(subtaskId, taskService.getAll()).size;
+    if (!window.confirm(`确定删除该子任务吗？${descendants ? `将同时删除 ${descendants} 项下级任务。` : ''}`)) return;
     const ok = taskService.deleteSubtask(task.id, subtaskId);
     if (!ok) {
       errorMessage.value = '删除子任务失败，请重试';
@@ -1103,6 +1198,12 @@ import TaskQuickActions from './TaskQuickActions.vue';
   const openParentTask = (): void => {
     if (!parentTask.value) return;
     openTaskInEditor(parentTask.value);
+  };
+
+  const openParentForSibling = async (): Promise<void> => {
+    openParentTask();
+    await nextTick();
+    document.querySelector<HTMLInputElement>('.task-editor .subtask-create-panel input')?.focus();
   };
 
   const hasUnchangedAllDaySchedule = (task: Task, formValue: TaskEditorForm): boolean => {
@@ -1262,17 +1363,11 @@ import TaskQuickActions from './TaskQuickActions.vue';
     window.removeEventListener('keydown', handleEditorKeydown);
     removeTemplateMenuListeners();
     closeLinkMenu();
+    if (descRenderTimer) clearTimeout(descRenderTimer);
+    if (descBlurTimer) clearTimeout(descBlurTimer);
     if (autoSaveTimer) {
       clearTimeout(autoSaveTimer);
       autoSaveTimer = null;
-    }
-    if (descRenderTimer) {
-      clearTimeout(descRenderTimer);
-      descRenderTimer = null;
-    }
-    if (descBlurTimer) {
-      clearTimeout(descBlurTimer);
-      descBlurTimer = null;
     }
   });
 
@@ -1295,7 +1390,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
       void _omit;
       const saved = taskService.saveTask(rest);
       for (const child of subtasks.value) {
-        taskService.saveTask({
+        const savedChild = taskService.saveTask({
           title: child.title,
           status: child.status,
           priority: child.priority,
@@ -1308,6 +1403,9 @@ import TaskQuickActions from './TaskQuickActions.vue';
           ...(child.dueEnd === undefined ? {} : { dueEnd: child.dueEnd }),
           ...(child.allDay === undefined ? {} : { allDay: child.allDay }),
         });
+        for (const grandchild of draftNestedChildren.get(child.id) ?? []) {
+          taskService.saveTask({ ...grandchild, parentTaskId: savedChild.id });
+        }
       }
       emit('saved', saved);
       closeEditor();
@@ -1326,6 +1424,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
     form.value.hasEndDate = false;
     form.value.endDate = '';
     form.value.endTime = '10:00';
+    form.value.reminderOffset = null;
   };
 
   const addDue = (): void => {
@@ -1364,6 +1463,14 @@ import TaskQuickActions from './TaskQuickActions.vue';
         <div class="task-editor-body">
           <section class="editor-main-column">
             <section class="title-workspace">
+              <nav v-if="taskPath.length > 0" class="task-path" aria-label="任务层级">
+                <template v-for="(ancestor, index) in taskPath" :key="ancestor.id">
+                  <span v-if="index > 0" aria-hidden="true">›</span>
+                  <button v-if="index < taskPath.length - 1" type="button" @click="openTaskInEditor(ancestor)">{{ ancestor.title }}</button>
+                  <span v-else aria-current="page">{{ ancestor.title }}</span>
+                </template>
+              </nav>
+              <p v-if="hasHierarchyIssue" class="subtask-context-hint">层级待整理：请在“位置”中选择合法上级。</p>
               <div class="hero-meta-row">
                 <div class="hero-meta-summary">
                   <span class="meta-pill" :class="`status-${form.status}`">
@@ -1376,12 +1483,6 @@ import TaskQuickActions from './TaskQuickActions.vue';
                   <template v-if="dueSummary">
                     <span class="meta-separator"></span>
                     <span class="meta-text meta-due">{{ dueSummary }}</span>
-                  </template>
-                  <template v-if="parentTask">
-                    <span class="meta-separator"></span>
-                    <button type="button" class="parent-task-link" @click="openParentTask">
-                      属于：{{ parentTask.title }}
-                    </button>
                   </template>
                 </div>
 
@@ -1434,7 +1535,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
                       <button
                         type="button"
                         class="btn btn-ghost"
-                        :disabled="!isEditMode || isChildTask"
+                        :disabled="!isEditMode || taskPath.length > 1"
                         @click="openTemplateSave"
                       >保存当前为模板</button>
                       <p class="template-menu-hint">套用模板不会覆盖当前截止时间；保存模板不包含日期和重复规则。</p>
@@ -1490,17 +1591,24 @@ import TaskQuickActions from './TaskQuickActions.vue';
                 <span class="section-count">{{ subtasks.length }} 项</span>
               </div>
 
-              <div v-if="!isChildTask" class="subtask-create-panel">
+              <div v-if="canAddSubtask" class="subtask-create-panel">
                 <SmartTaskInput
                   placeholder="输入子任务标题，!优先级 ~分组 #标签"
                   submit-label="新增"
                   @create="handleCreateSubtaskFromInput"
                 />
               </div>
-              <p v-else class="subtask-context-hint">当前任务是子任务，可从父任务中管理同级执行项。</p>
+              <p v-if="statusMessage" class="subtask-context-hint" role="status">{{ statusMessage }}</p>
+              <p v-else-if="!canAddSubtask" class="subtask-context-hint">
+                {{ hasHierarchyIssue ? '请先整理当前层级。' : '任务最多分三级。' }}
+                <button v-if="!hasHierarchyIssue && parentTask" type="button" class="btn btn-ghost" @click="openParentForSibling">新增同级任务</button>
+              </p>
 
               <ul v-if="subtasks.length > 0" class="subtask-list">
                 <li v-for="subtask in subtasks" :key="subtask.id" class="subtask-item">
+                  <SubtaskOrderControl :task="{ ...subtask, parentTaskId: editorOrderParent.id }" :tasks="editorOrderTasks"
+                    :visible="editorOrderChildren" scope="editor" :persist="!!currentTask" :before-reorder="prepareToLeave"
+                    @reordered="handleChildReordered" />
                   <TaskQuickActions :task="subtask" :show-more="false" popover-z-index="var(--z-dialog)"
                     @cycle-status="handleSubtaskCycle" @set-priority="(_, priority) => handleSubtaskPriorityChange(subtask, priority)" />
 
@@ -1509,6 +1617,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
                     <span class="subtask-title" :class="{ done: subtask.status === 'done' }">{{ subtask.title }}</span>
                     <span class="subtask-meta-row">
                       <span class="subtask-chip muted">{{ formatTaskDue(subtask) }}</span>
+                      <span v-if="hasDirectChildren(subtask.id)" class="subtask-chip muted">子任务 {{ childProgress(subtask.id) }}</span>
                       <span v-if="parentTask" class="subtask-chip muted">属于：{{ parentTask.title }}</span>
                     </span>
                   </button>
@@ -1522,7 +1631,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
                   </div>
                 </li>
               </ul>
-              <p v-else class="subtask-empty">{{ isChildTask ? '当前子任务没有下级执行项。' : '暂无子任务，先拆出一个最小行动项。' }}</p>
+              <p v-else-if="canAddSubtask" class="subtask-empty">暂无子任务，先拆出一个最小行动项。</p>
             </section>
           </section>
 
@@ -1531,6 +1640,14 @@ import TaskQuickActions from './TaskQuickActions.vue';
 
             <section class="organization-section" aria-labelledby="organization-heading">
               <h4 id="organization-heading">组织</h4>
+
+              <label v-if="currentTask" class="field-block">
+                <span class="field-label">位置</span>
+                <select class="task-parent-select" :value="currentTask.parentTaskId ?? ''" @change="moveTaskToParent">
+                  <option value="">一级任务</option>
+                  <option v-for="candidate in moveCandidates" :key="candidate.id" :value="candidate.id">在 {{ candidate.label }} 下</option>
+                </select>
+              </label>
 
               <div class="field-block">
                 <span class="field-label">分组</span>
@@ -1603,8 +1720,9 @@ import TaskQuickActions from './TaskQuickActions.vue';
               <div class="planning-field due-section">
                 <div class="planning-field-heading">
                   <span class="field-label">截止</span>
-                <button v-if="form.hasDue" type="button" class="due-clear-btn" title="移除截止时间" @click="clearDue">
+                <button v-if="form.hasDue" type="button" class="due-clear-btn" title="清除截止日期" @click="clearDue">
                   <AppIcon name="x" :size="13" />
+                  <span>清除截止日期</span>
                 </button>
                 </div>
 
@@ -1643,7 +1761,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
                       :value="endInputValue"
                       class="due-input"
                       aria-label="截止时间"
-                      @input="updateDueInput('end', ($event.target as HTMLInputElement).value)"
+                      @change="updateDueInput('end', ($event.target as HTMLInputElement).value)"
                       @click="openNativeDatePicker"
                     />
                   </div>
@@ -1762,6 +1880,35 @@ import TaskQuickActions from './TaskQuickActions.vue';
 </template>
 
 <style scoped>
+  .task-path {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-1);
+    margin-bottom: var(--space-2);
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+  }
+
+  .task-path button {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .task-path button:hover,
+  .task-path button:focus-visible {
+    color: var(--color-accent);
+    text-decoration: underline;
+  }
+
+  .task-path [aria-current="page"] {
+    color: var(--color-text-primary);
+    font-weight: 600;
+  }
+
   .task-editor-mask {
     position: fixed;
     inset: 0;
@@ -2660,13 +2807,14 @@ import TaskQuickActions from './TaskQuickActions.vue';
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 24px;
-    height: 24px;
-    padding: 0;
-    border: none;
-    background: transparent;
+    gap: 4px;
+    min-height: 28px;
+    padding: 2px 6px;
+    border: 1px solid var(--color-border-subtle);
+    background: var(--color-bg-input);
     color: var(--color-text-muted);
     border-radius: var(--radius-sm);
+    font-size: var(--text-xs);
     cursor: pointer;
     transition: color var(--transition-fast, 120ms ease), background var(--transition-fast, 120ms ease);
   }

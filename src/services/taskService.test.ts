@@ -125,6 +125,60 @@ const storageKeysWithBackup = STORAGE_KEYS as StorageKeysWithBackup;
 const dbStorage = new MockDbStorage();
 
 describe('taskService', () => {
+	it('writes only the parent document for reordering and rejects storage conflicts', () => {
+		const db = new MockDocumentDb();
+		Reflect.set(window, 'utools', { db, dbStorage });
+		taskService.replaceAll([createTaskFixture({ id: 'parent', childOrder: ['a', 'b'] }), ...['a', 'b'].map((id) => createTaskFixture({ id, parentTaskId: 'parent' }))]);
+		const put = vi.spyOn(db, 'put');
+		expect(taskService.reorderSubtasks('parent', ['a', 'b'], ['b', 'a'], ['a', 'b'])?.childOrder).toEqual(['b', 'a']);
+		expect(put).toHaveBeenCalledOnce();
+		expect(put.mock.calls[0]![0]._id).toBe('jianyue/task/parent');
+		db.forceNextPutConflict();
+		expect(taskService.reorderSubtasks('parent', ['b', 'a'], ['a', 'b'], ['b', 'a'])).toBeNull();
+		expect(taskService.getById('parent')?.childOrder).toEqual(['b', 'a']);
+	});
+
+	it('retains child order through export, import, archive and restore', () => {
+		taskService.replaceAll([createTaskFixture({ id: 'parent', childOrder: ['b', 'a'] }), ...['a', 'b'].map((id) => createTaskFixture({ id, parentTaskId: 'parent' }))]);
+		const exported = taskService.exportTasks();
+		taskService.replaceAll([]);
+		expect(taskService.importTasks(exported).importedCount).toBe(3);
+		taskService.archive('parent');
+		taskService.unarchive('parent');
+		expect(taskService.getChildTasks('parent').map((task) => task.id)).toEqual(['b', 'a']);
+	});
+
+	it('appends newly created siblings even when timestamps are equal', () => {
+		taskService.replaceAll([createTaskFixture({ id: 'parent' })]);
+		vi.spyOn(Date, 'now').mockReturnValue(300);
+		vi.spyOn(Math, 'random').mockReturnValueOnce(0.8).mockReturnValueOnce(0.1);
+		const first = taskService.addSubtask('parent', '第一项')!;
+		const second = taskService.addSubtask('parent', '第二项')!;
+		expect(taskService.getChildTasks('parent').map((task) => task.id)).toEqual([first.id, second.id]);
+	});
+
+	it('orders legacy children by creation and preserves explicit order through ordinary saves', () => {
+		const parent = { ...createTaskFixture({ id: 'parent' }), childOrder: ['c', 'a', 'b'] };
+		const children = ['a', 'b', 'c'].map((id, index) => createTaskFixture({ id, parentTaskId: 'parent', createdAt: index + 1 }));
+		taskService.replaceAll([...children].reverse().concat([parent]));
+		expect(taskService.getChildTasks('parent').map((task) => task.id)).toEqual(['c', 'a', 'b']);
+		taskService.update('parent', { description: '保留顺序' });
+		expect(taskService.getChildTasks('parent').map((task) => task.id)).toEqual(['c', 'a', 'b']);
+		taskService.replaceAll([createTaskFixture({ id: 'legacy' }), ...children.map((task) => ({ ...task, parentTaskId: 'legacy' })).reverse()]);
+		expect(taskService.getChildTasks('legacy').map((task) => task.id)).toEqual(['a', 'b', 'c']);
+	});
+
+	it('reorders only visible sibling slots and rejects stale or foreign orders', () => {
+		const parent = { ...createTaskFixture({ id: 'parent', remindedAt: 500 }), childOrder: ['a', 'hidden', 'b', 'c'] };
+		taskService.replaceAll([parent, ...['a', 'hidden', 'b', 'c'].map((id) => createTaskFixture({ id, parentTaskId: 'parent' }))]);
+		const result = taskService.reorderSubtasks('parent', ['a', 'b', 'c'], ['c', 'a', 'b'], ['a', 'hidden', 'b', 'c']);
+		expect(result?.childOrder).toEqual(['c', 'hidden', 'a', 'b']);
+		expect(result?.remindedAt).toBe(500);
+		expect(taskService.reorderSubtasks('parent', ['a', 'b', 'c'], ['b', 'a', 'c'], ['a', 'hidden', 'b', 'c'])).toBeNull();
+		expect(taskService.reorderSubtasks('parent', ['a', 'foreign'], ['foreign', 'a'], ['c', 'hidden', 'a', 'b'])).toBeNull();
+		expect(taskService.getChildTasks('parent').map((task) => task.id)).toEqual(['c', 'hidden', 'a', 'b']);
+	});
+
 	it('preserves reminder acknowledgement for unchanged trigger values and unrelated updates', () => {
 		const task = taskService.create({ title: '提醒', status: 'todo', priority: 'medium', tags: [], group: '', description: '', dueEnd: 1000, reminderOffset: 0, remindedAt: 2000 });
 		expect(taskService.update(task.id, { description: '新描述' })?.remindedAt).toBe(2000);
@@ -139,13 +193,6 @@ describe('taskService', () => {
 		expect(updated?.dueStart).toBeUndefined();
 		expect(updated?.dueEnd).toBeUndefined();
 		expect(taskService.getById(task.id)?.dueEnd).toBeUndefined();
-	});
-
-	beforeEach(() => {
-		dbStorage.clear();
-		Reflect.set(taskService, 'memoryBackup', null);
-		Reflect.set(window, 'utools', { dbStorage });
-		vi.restoreAllMocks();
 	});
 
 	beforeEach(() => {
@@ -885,7 +932,7 @@ describe('taskService', () => {
 			expect(taskService.getById(parent.id)).toMatchObject({ status: 'doing', updatedAt: 20_000 });
 		});
 
-		it('does not touch a parent that is already doing or done', () => {
+		it('keeps a doing parent unchanged and reopens a done parent', () => {
 			vi.spyOn(Date, 'now').mockReturnValue(20_000);
 			const doingParent = createTaskFixture({ id: 'doing-parent', status: 'doing', updatedAt: 100 });
 			const doneParent = createTaskFixture({ id: 'done-parent', status: 'done', updatedAt: 200 });
@@ -897,7 +944,7 @@ describe('taskService', () => {
 			taskService.changeStatus(childOfDone.id, 'doing');
 
 			expect(taskService.getById(doingParent.id)).toMatchObject({ updatedAt: 100 });
-			expect(taskService.getById(doneParent.id)).toMatchObject({ status: 'done', updatedAt: 200 });
+			expect(taskService.getById(doneParent.id)).toMatchObject({ status: 'doing', updatedAt: 20_000 });
 		});
 
 		it('does nothing when the task has no parent', () => {
@@ -921,6 +968,148 @@ describe('taskService', () => {
 			expect(taskService.getById(parentA.id)).toMatchObject({ status: 'doing' });
 			expect(taskService.getById(parentB.id)).toMatchObject({ status: 'doing' });
 		});
+	});
+});
+
+describe('three-level task hierarchy', () => {
+	beforeEach(() => {
+		dbStorage.clear();
+		Reflect.set(window, 'utools', { dbStorage });
+		vi.restoreAllMocks();
+	});
+
+	it('allows a third-level task but rejects a fourth-level child', () => {
+		taskService.replaceAll([createTaskFixture({ id: 'root' })]);
+		const second = taskService.addSubtask('root', '二级')!;
+		const third = taskService.addSubtask(second.id, '三级')!;
+		expect(third.parentTaskId).toBe(second.id);
+		expect(taskService.addSubtask(third.id, '第四级')).toBeNull();
+		expect(taskService.getAll()).toHaveLength(3);
+	});
+
+	it('rejects reparenting a subtree when its deepest node would become fourth-level', () => {
+		taskService.replaceAll([
+			createTaskFixture({ id: 'root' }),
+			createTaskFixture({ id: 'second', parentTaskId: 'root' }),
+			createTaskFixture({ id: 'third', parentTaskId: 'second' }),
+			createTaskFixture({ id: 'other' }),
+			createTaskFixture({ id: 'other-child', parentTaskId: 'other' }),
+		]);
+		expect(() => taskService.update('second', { parentTaskId: 'other-child' })).toThrow('最多三级');
+		expect(taskService.getById('second')?.parentTaskId).toBe('root');
+	});
+
+	it('blocks parent completion while a third-level descendant remains active', () => {
+		taskService.replaceAll([
+			createTaskFixture({ id: 'root', status: 'doing' }),
+			createTaskFixture({ id: 'second', parentTaskId: 'root', status: 'done' }),
+			createTaskFixture({ id: 'third', parentTaskId: 'second', status: 'todo' }),
+		]);
+		expect(taskService.changeStatus('root', 'done')).toBeNull();
+		expect(taskService.getById('root')?.status).toBe('doing');
+	});
+
+	it('deletes and archives every descendant regardless of storage order', () => {
+		taskService.replaceAll([
+			createTaskFixture({ id: 'third', parentTaskId: 'second' }),
+			createTaskFixture({ id: 'second', parentTaskId: 'root' }),
+			createTaskFixture({ id: 'root' }),
+			createTaskFixture({ id: 'unrelated' }),
+		]);
+		taskService.archive('root');
+		expect(taskService.getById('third')?.archivedAt).toBeDefined();
+		expect(taskService.delete('root')).toBe(true);
+		expect(taskService.getAll().map((task) => task.id)).toEqual(['unrelated']);
+	});
+
+	it('promotes every ancestor when a third-level task starts', () => {
+		taskService.replaceAll([
+			createTaskFixture({ id: 'root', status: 'todo' }),
+			createTaskFixture({ id: 'second', parentTaskId: 'root', status: 'todo' }),
+			createTaskFixture({ id: 'third', parentTaskId: 'second', status: 'todo' }),
+		]);
+		taskService.changeStatus('third', 'doing');
+		expect(taskService.getById('second')?.status).toBe('doing');
+		expect(taskService.getById('root')?.status).toBe('doing');
+	});
+
+	it('reopens completed ancestors when a new third-level task is added', () => {
+		taskService.replaceAll([
+			createTaskFixture({ id: 'root', status: 'done' }),
+			createTaskFixture({ id: 'second', parentTaskId: 'root', status: 'done' }),
+		]);
+		taskService.addSubtask('second', '新增工作');
+		expect(taskService.getById('second')?.status).toBe('doing');
+		expect(taskService.getById('root')?.status).toBe('doing');
+	});
+
+	it('batch completion respects descendant status and can complete a selected whole subtree', () => {
+		taskService.replaceAll([
+			createTaskFixture({ id: 'root', status: 'doing' }),
+			createTaskFixture({ id: 'second', parentTaskId: 'root', status: 'done' }),
+			createTaskFixture({ id: 'third', parentTaskId: 'second', status: 'todo' }),
+		]);
+		expect(taskService.bulkUpdate(['root'], { status: 'done' })).toBe(0);
+		expect(taskService.getById('root')?.status).toBe('doing');
+		expect(taskService.bulkUpdate(['root', 'second', 'third'], { status: 'done' })).toBe(3);
+		expect(taskService.getAll().every((task) => task.status === 'done')).toBe(true);
+	});
+
+	it('repeats the whole completed subtree with fresh ids and shifted dates', () => {
+		const day = 86_400_000;
+		taskService.replaceAll([
+			createTaskFixture({ id: 'root', status: 'doing', dueEnd: day, repeat: { type: 'daily', interval: 1 } }),
+			createTaskFixture({ id: 'second', parentTaskId: 'root', status: 'done', dueEnd: day - 2_000 }),
+			createTaskFixture({ id: 'third', parentTaskId: 'second', status: 'done', dueEnd: day - 1_000 }),
+		]);
+		taskService.changeStatus('root', 'done');
+		const nextRoot = taskService.getAll().find((task) => task.id !== 'root' && !task.parentTaskId)!;
+		const nextSecond = taskService.getChildTasks(nextRoot.id)[0]!;
+		const nextThird = taskService.getChildTasks(nextSecond.id)[0]!;
+		expect([nextRoot.status, nextSecond.status, nextThird.status]).toEqual(['todo', 'todo', 'todo']);
+		expect([nextRoot.dueEnd, nextSecond.dueEnd, nextThird.dueEnd]).toEqual([2 * day, 2 * day - 2_000, 2 * day - 1_000]);
+	});
+
+	it('bulk reopening a grandchild reopens every completed ancestor', () => {
+		taskService.replaceAll([
+			createTaskFixture({ id: 'root', status: 'done' }),
+			createTaskFixture({ id: 'second', parentTaskId: 'root', status: 'done' }),
+			createTaskFixture({ id: 'third', parentTaskId: 'second', status: 'done' }),
+		]);
+		taskService.bulkUpdate(['third'], { status: 'todo' });
+		expect(taskService.getById('second')?.status).toBe('doing');
+		expect(taskService.getById('root')?.status).toBe('doing');
+	});
+
+	it('rejects overlapping repeat rules on an ancestor and descendant', () => {
+		taskService.replaceAll([
+			createTaskFixture({ id: 'root', repeat: { type: 'daily', interval: 1 } }),
+		]);
+		expect(() => taskService.saveTask({
+			title: '二级', status: 'todo', priority: 'medium', tags: [], group: '', description: '',
+			parentTaskId: 'root', repeat: { type: 'weekly', interval: 1 },
+		})).toThrow('重复规则');
+		taskService.replaceAll([
+			createTaskFixture({ id: 'root' }),
+			createTaskFixture({ id: 'second', parentTaskId: 'root', repeat: { type: 'weekly', interval: 1 } }),
+		]);
+		expect(() => taskService.update('root', { repeat: { type: 'daily', interval: 1 } })).toThrow('重复规则');
+	});
+
+	it('does not add a child beneath an orphaned historical task', () => {
+		taskService.replaceAll([createTaskFixture({ id: 'orphan', parentTaskId: 'missing' })]);
+		expect(() => taskService.saveTask({
+			title: '新子任务', status: 'todo', priority: 'medium', tags: [], group: '', description: '',
+			parentTaskId: 'orphan',
+		})).toThrow('层级待整理');
+	});
+
+	it('backs up the hierarchy before moving a task to repair its parent', () => {
+		taskService.replaceAll([createTaskFixture({ id: 'orphan', parentTaskId: 'missing' })]);
+		expect(taskService.update('orphan', { parentTaskId: undefined })?.parentTaskId).toBeUndefined();
+		expect(taskServiceWithBackup.hasBackup()).toBe(true);
+		expect(taskServiceWithBackup.restoreLatestBackup()).toBe(true);
+		expect(taskService.getById('orphan')?.parentTaskId).toBe('missing');
 	});
 });
 

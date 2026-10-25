@@ -15,6 +15,7 @@ import { DEFAULT_TASK_SORT_CONFIG } from '../../services/filterUtils';
 import { buildCompletedListRows } from '../../services/listViewProjection';
 import { searchAndSortTasks } from '../../services/searchService';
 import { taskService } from '../../services/taskService';
+import { getDescendantIds, getSubtreeIds, getTaskPath } from '../../services/taskHierarchy';
 import { taskWorkflowService } from '../../services/taskWorkflowService';
 import type { SaveTaskInput, Task, TaskPriority, TaskSearchFilter, TaskSortConfig, TaskStatus } from '../../types/task';
 
@@ -32,6 +33,12 @@ import type { SaveTaskInput, Task, TaskPriority, TaskSearchFilter, TaskSortConfi
   const editorRef = ref<InstanceType<typeof TaskEditor> | null>(null);
   defineExpose({ prepareToLeave: () => editorRef.value?.prepareToLeave?.() ?? true });
   const editingTask = ref<Task | null>(null);
+  const collapsedTaskIds = ref<Set<string>>((() => {
+    try {
+      const saved: unknown = JSON.parse(window.sessionStorage.getItem('jianyue.listCollapsedTasks') ?? '[]');
+      return new Set(Array.isArray(saved) ? saved.filter((id): id is string => typeof id === 'string') : []);
+    } catch { return new Set<string>(); }
+  })());
 
   // 批量操作状态：按 id 集合维护，避免排序/筛选联动问题
   const batchMode = ref(false);
@@ -63,11 +70,38 @@ import type { SaveTaskInput, Task, TaskPriority, TaskSearchFilter, TaskSortConfi
   });
 
   const visibleTasks = computed(() =>
-    taskService.getTasksInParentOrder(sortedVisibleTasks.value),
+    taskService.getTasksInParentOrder(sortedVisibleTasks.value, props.tasks),
   );
+  const filterHidesTasks = computed(() => visibleTasks.value.length < props.tasks.length);
+
+  const hasDeepHierarchy = computed(() => visibleTasks.value.some((task) => getTaskPath(task.id, props.tasks).length >= 3));
+  const displayRows = computed(() => {
+    const matched = new Set(visibleTasks.value.map((task) => task.id));
+    const required = new Set(matched);
+    for (const task of visibleTasks.value) {
+      for (const ancestor of getTaskPath(task.id, props.tasks)) required.add(ancestor.id);
+    }
+    const ordered = taskService.getTasksInParentOrder(props.tasks.filter((task) => required.has(task.id)), props.tasks);
+    const autoExpand = filterHidesTasks.value;
+    return ordered.filter((task) => autoExpand || !getTaskPath(task.id, props.tasks).slice(0, -1)
+      .some((ancestor) => collapsedTaskIds.value.has(ancestor.id)))
+      .map((task) => ({
+        task,
+        context: !matched.has(task.id),
+        hasChildren: props.tasks.some((child) => child.parentTaskId === task.id),
+      }));
+  });
+
+  const toggleCollapsed = (taskId: string): void => {
+    const next = new Set(collapsedTaskIds.value);
+    if (next.has(taskId)) next.delete(taskId);
+    else next.add(taskId);
+    collapsedTaskIds.value = next;
+    try { window.sessionStorage.setItem('jianyue.listCollapsedTasks', JSON.stringify([...next])); } catch { /* Local UI preference is best effort. */ }
+  };
 
   const completedRows = computed(() =>
-    buildCompletedListRows(props.tasks, sortedVisibleTasks.value),
+    buildCompletedListRows(props.tasks, visibleTasks.value),
   );
 
   const statusLabels: Record<TaskStatus, string> = {
@@ -162,7 +196,8 @@ import type { SaveTaskInput, Task, TaskPriority, TaskSearchFilter, TaskSortConfi
 
   const batchDelete = (): void => {
     if (selectedIds.value.size === 0) return;
-    if (!window.confirm(`确定删除选中的 ${selectedIds.value.size} 条任务？`)) return;
+    const affected = getSubtreeIds(selectedIds.value, props.tasks);
+    if (!window.confirm(`确定删除选中的 ${selectedIds.value.size} 条任务吗？共将删除 ${affected.size} 项（含下级任务）。`)) return;
     taskService.bulkDelete(selectedArray());
     finalizeBatch();
   };
@@ -193,7 +228,8 @@ import type { SaveTaskInput, Task, TaskPriority, TaskSearchFilter, TaskSortConfi
   };
 
   const handleDelete = (task: Task): void => {
-    if (!window.confirm(`确定删除“${task.title}”吗？`)) return;
+    const descendants = getDescendantIds(task.id, props.tasks).size;
+    if (!window.confirm(`确定删除“${task.title}”吗？${descendants ? `将同时删除 ${descendants} 项下级任务。` : ''}`)) return;
     taskService.delete(task.id);
     emit('refresh');
   };
@@ -275,7 +311,7 @@ import type { SaveTaskInput, Task, TaskPriority, TaskSearchFilter, TaskSortConfi
 
     <!-- Task list -->
     <div v-else class="task-list">
-      <template v-if="isCompletedOnly">
+      <template v-if="isCompletedOnly && !hasDeepHierarchy">
         <template v-for="row in completedRows" :key="row.kind === 'parent-context' ? `parent-${row.parent.id}` : row.item.task.id">
           <section v-if="row.kind === 'parent-context'" class="completed-parent-group">
             <header class="completed-parent-group__header">
@@ -288,8 +324,9 @@ import type { SaveTaskInput, Task, TaskPriority, TaskSearchFilter, TaskSortConfi
             </header>
             <div class="completed-parent-group__children">
               <TaskCard v-for="item in row.children" :key="item.task.id" :task="item.task" variant="row"
+                :order-tasks="tasks" :order-visible="visibleTasks" order-scope="list" @reordered="handleSaved"
                 :selectable="batchMode" :selected="isSelected(item.task.id)" :depth="item.depth"
-                :parent-title="item.parentTitle" :show-status-toggle="false" @click="handleOpenEdit"
+                :parent-title="item.parentTitle" :show-status-toggle="false" @click="handleOpenEdit" @open-ancestor="handleOpenEdit"
                 @toggle-select="onToggleSelect">
                 <template #actions="{ task: t }">
                   <PomodoroStartButton v-if="!batchMode" :task="t" />
@@ -301,8 +338,9 @@ import type { SaveTaskInput, Task, TaskPriority, TaskSearchFilter, TaskSortConfi
             </div>
           </section>
           <TaskCard v-else :task="row.item.task" variant="row" :selectable="batchMode"
+            :order-tasks="tasks" :order-visible="visibleTasks" order-scope="list" @reordered="handleSaved"
             :selected="isSelected(row.item.task.id)" :depth="row.item.depth" :parent-title="row.item.parentTitle"
-            :show-status-toggle="false" @click="handleOpenEdit" @toggle-select="onToggleSelect">
+            :show-status-toggle="false" @click="handleOpenEdit" @open-ancestor="handleOpenEdit" @toggle-select="onToggleSelect">
             <template #actions="{ task: t }">
               <PomodoroStartButton v-if="!batchMode" :task="t" />
               <TaskQuickActions v-if="!batchMode" :task="t" :allow-delete="isArchiveView"
@@ -313,16 +351,27 @@ import type { SaveTaskInput, Task, TaskPriority, TaskSearchFilter, TaskSortConfi
         </template>
       </template>
       <template v-else>
-        <TaskCard v-for="task in visibleTasks" :key="task.id" :task="task" variant="row" :selectable="batchMode"
-          :selected="isSelected(task.id)" :depth="getTaskDepth(task)" :parent-title="getParentTitle(task)"
-          :show-status-toggle="false" @click="handleOpenEdit" @toggle-select="onToggleSelect">
-          <template #actions="{ task: t }">
-            <PomodoroStartButton v-if="!batchMode" :task="t" />
-            <TaskQuickActions v-if="!batchMode" :task="t" :allow-delete="isArchiveView"
-              @cycle-status="quickActions.cycleStatus" @set-priority="quickActions.setPriority"
-              @toggle-archive="quickActions.toggleArchive" @delete="handleDelete" />
-          </template>
-        </TaskCard>
+        <div v-for="row in displayRows" :key="row.task.id" class="list-hierarchy-row"
+          :class="{ 'list-context-row': row.context }">
+          <button v-if="row.hasChildren" type="button" class="list-hierarchy-toggle"
+            :aria-label="`${!filterHidesTasks && collapsedTaskIds.has(row.task.id) ? '展开' : '折叠'} ${row.task.title} 的子任务`"
+            :aria-expanded="filterHidesTasks || !collapsedTaskIds.has(row.task.id)"
+            :disabled="filterHidesTasks"
+            @click="toggleCollapsed(row.task.id)">
+            <AppIcon :name="collapsedTaskIds.has(row.task.id) ? 'chevronRight' : 'chevronDown'" :size="15" />
+          </button>
+          <TaskCard :task="row.task" variant="row" :selectable="batchMode && !row.context"
+            :order-tasks="tasks" :order-visible="visibleTasks" order-scope="list" @reordered="handleSaved"
+            :selected="isSelected(row.task.id)" :depth="Math.min(2, getTaskDepth(row.task))" :parent-title="getParentTitle(row.task)"
+            :show-status-toggle="false" :clickable="!row.context" @click="handleOpenEdit" @open-ancestor="handleOpenEdit" @toggle-select="onToggleSelect">
+            <template #actions="{ task: t }">
+              <PomodoroStartButton v-if="!batchMode && !row.context" :task="t" />
+              <TaskQuickActions v-if="!batchMode && !row.context" :task="t" :allow-delete="isArchiveView"
+                @cycle-status="quickActions.cycleStatus" @set-priority="quickActions.setPriority"
+                @toggle-archive="quickActions.toggleArchive" @delete="handleDelete" />
+            </template>
+          </TaskCard>
+        </div>
       </template>
     </div>
 
@@ -333,6 +382,26 @@ import type { SaveTaskInput, Task, TaskPriority, TaskSearchFilter, TaskSortConfi
 </template>
 
 <style scoped>
+  .list-hierarchy-row { position: relative; }
+  .list-hierarchy-toggle {
+    position: absolute;
+    z-index: 1;
+    left: 2px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border: 0;
+    background: transparent;
+    color: var(--color-text-muted);
+    cursor: pointer;
+  }
+  .list-hierarchy-toggle:focus-visible { outline: 2px solid var(--color-accent); border-radius: var(--radius-sm); }
+  .list-context-row { opacity: .65; }
+  .list-context-row :deep(.task-card) { cursor: default; }
+
   .list-view {
     padding: var(--space-4) var(--space-5);
     display: flex;

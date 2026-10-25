@@ -23,7 +23,7 @@
 	],
 	"tools": {
 		"todo_create_task": {
-			"description": "创建一项待办；仅 title 必填。priority 省略时默认 medium；其他可选字段可省略。子任务也作为任务创建，使用 parent_task_id 关联父任务。",
+			"description": "创建一项待办；仅 title 必填。最多三级任务，parent_task_id 只能指向一级或二级任务。子任务默认复制父任务的优先级、分组和标签，不复制日期、提醒或重复规则；若恢复了已完成的上级，返回 reopened_ancestor_ids。",
 			"inputSchema": {
 				"type": "object",
 				"additionalProperties": false,
@@ -40,11 +40,11 @@
 							"high",
 							"urgent"
 						],
-						"description": "可选。任务优先级；省略时默认 medium。"
+						"description": "可选。任务优先级；子任务省略时复制父任务，否则默认 medium。"
 					},
 					"parent_task_id": {
 						"type": "string",
-						"description": "可选。已存在父任务的 ID；省略时不处理。"
+						"description": "可选。已存在一级或二级父任务的 ID；不能创建第四级。"
 					},
 					"due_start": {
 						"type": "string",
@@ -63,11 +63,11 @@
 						"items": {
 							"type": "string"
 						},
-						"description": "可选。标签字符串列表；默认空列表。"
+						"description": "可选。标签字符串列表；子任务省略时复制父任务，否则默认空列表。"
 					},
 					"group": {
 						"type": "string",
-						"description": "可选。分组或项目名称；默认空字符串。"
+						"description": "可选。分组或项目名称；子任务省略时复制父任务，否则默认空字符串。"
 					},
 					"description": {
 						"type": "string",
@@ -117,7 +117,7 @@
 			}
 		},
 		"todo_get_task": {
-			"description": "按 ID 获取一个任务的完整详情及直接子任务摘要（输出字段为 children）；输出中的 due_date 仅为只读兼容别名，更新任务时请使用 due_start 或 due_end。task_id 必填，没有可选参数。",
+			"description": "按 ID 获取任务详情、完整上级路径、级别及直接子任务摘要（children）；最多三级。due_date 仅为只读兼容别名。task_id 必填。",
 			"inputSchema": {
 				"type": "object",
 				"additionalProperties": false,
@@ -133,7 +133,7 @@
 			}
 		},
 		"todo_search_tasks": {
-			"description": "按条件搜索任务；所有参数均可省略。默认查询未归档任务，包含已完成任务，按 createdAt 倒序，limit 为 50、offset 为 0。日期范围按任务时间段相交匹配。每个结果均返回 subtasks 直接子任务摘要（含 id）；子任务自身也会作为独立任务返回。输出中的 due_date 仅为只读兼容别名，更新任务时请使用 due_start 或 due_end。",
+			"description": "按条件搜索任务；默认查询未归档任务，按 createdAt 倒序，limit 为 50。每项独立返回，包含级别、完整上级路径及直接子任务摘要；三级任务即使父任务未匹配也会返回。due_date 仅为只读兼容别名。",
 			"inputSchema": {
 				"type": "object",
 				"additionalProperties": false,
@@ -244,7 +244,7 @@
 			}
 		},
 		"todo_update_task": {
-			"description": "更新任务。task_id 必填；只修改提供的字段；省略的字段不会修改。status 和 priority 省略时不修改。status 改为 done 时会按重复规则生成下一实例。",
+			"description": "更新任务。task_id 必填；仅修改提供的字段。parent_task_id 用于移动到其他父任务，detach_from_parent=true 用于移为一级；移动后整棵子树不得超过三级。存在未完成后代时不能完成父任务；恢复已完成上级时返回 reopened_ancestor_ids。",
 			"inputSchema": {
 				"type": "object",
 				"additionalProperties": false,
@@ -278,7 +278,11 @@
 					},
 					"parent_task_id": {
 						"type": "string",
-						"description": "可选。父任务 ID；省略时保持当前父任务。"
+						"description": "可选。父任务 ID；省略时保持当前位置。移动整棵子树后仍不得超过三级。"
+					},
+					"detach_from_parent": {
+						"type": "boolean",
+						"description": "可选。true 将当前任务及其后代移为一级任务；不能与 parent_task_id 同时提供。"
 					},
 					"due_start": {
 						"type": "string",
@@ -355,7 +359,7 @@
 			}
 		},
 		"todo_delete_task": {
-			"description": "永久删除一个任务及其直接子任务。调用方必须先获得用户确认；任务处理器不会自行验证确认状态。task_id 必填，没有可选参数。",
+			"description": "永久删除一个任务及其所有层级的后代。调用方必须先获得用户确认；任务处理器不会自行验证确认状态。task_id 必填。",
 			"inputSchema": {
 				"type": "object",
 				"additionalProperties": false,
@@ -371,7 +375,7 @@
 			}
 		},
 		"todo_bulk_update": {
-			"description": "批量更新最多 100 个任务的状态、优先级、分组或归档状态。task_ids 必填，且至少提供一个更新字段；省略的字段不会修改。批量完成重复任务也会生成下一实例。",
+			"description": "批量更新最多 100 个任务的状态、优先级、分组或归档状态。批量完成会检查未完成后代；归档会覆盖全部后代。重复任务完成后复制其子树。",
 			"inputSchema": {
 				"type": "object",
 				"additionalProperties": false,
@@ -454,7 +458,7 @@
 			}
 		},
 		"todo_create_template": {
-			"description": "创建可复用任务方案；name 和 title 必填。priority 省略时默认 medium；其他可选字段可省略。模板保存任务内容和步骤，不保存日期或重复规则。",
+			"description": "创建可复用任务方案；name 和 title 必填。child_tasks 中的 children 可定义三级任务；模板不保存日期或重复规则。",
 			"inputSchema": {
 				"type": "object",
 				"additionalProperties": false,
@@ -529,6 +533,22 @@
 								},
 								"description": {
 									"type": "string"
+								},
+								"children": {
+									"type": "array",
+									"description": "可选。此二级子任务下的三级子任务；不得继续嵌套。",
+									"items": {
+										"type": "object",
+										"additionalProperties": false,
+										"properties": {
+											"title": { "type": "string" },
+											"priority": { "type": "string", "enum": ["low", "medium", "high", "urgent"] },
+											"tags": { "type": "array", "items": { "type": "string" } },
+											"group": { "type": "string" },
+											"description": { "type": "string" }
+										},
+										"required": ["title"]
+									}
 								}
 							},
 							"required": [
@@ -627,6 +647,22 @@
 								},
 								"description": {
 									"type": "string"
+								},
+								"children": {
+									"type": "array",
+									"description": "可选。此二级子任务下的三级子任务；不得继续嵌套。",
+									"items": {
+										"type": "object",
+										"additionalProperties": false,
+										"properties": {
+											"title": { "type": "string" },
+											"priority": { "type": "string", "enum": ["low", "medium", "high", "urgent"] },
+											"tags": { "type": "array", "items": { "type": "string" } },
+											"group": { "type": "string" },
+											"description": { "type": "string" }
+										},
+										"required": ["title"]
+									}
 								}
 							},
 							"required": [
@@ -646,7 +682,7 @@
 			}
 		},
 		"todo_apply_template": {
-			"description": "从模板构建一个任务及其扁平子任务。template_id 必填；未提供的内容字段继承模板，未提供的内容字段继承模板。description、priority、tags、group 和 child_tasks 可按本次需求覆盖。child_tasks 传入后整体替换模板步骤。日期和提醒只作用于本次创建，不会修改模板；模板不会产生重复规则。",
+			"description": "从模板构建一个任务及最多两层子任务。template_id 必填；description、priority、tags、group 和 child_tasks 可覆盖模板内容；child_tasks 整体替换模板步骤。日期和提醒只作用于本次创建。",
 			"inputSchema": {
 				"type": "object",
 				"additionalProperties": false,
@@ -697,6 +733,22 @@
 								"description": {
 									"type": "string",
 									"description": "可选。子任务描述。"
+								},
+								"children": {
+									"type": "array",
+									"description": "可选。此二级子任务下的三级子任务；不得继续嵌套。",
+									"items": {
+										"type": "object",
+										"additionalProperties": false,
+										"properties": {
+											"title": { "type": "string" },
+											"priority": { "type": "string", "enum": ["low", "medium", "high", "urgent"] },
+											"tags": { "type": "array", "items": { "type": "string" } },
+											"group": { "type": "string" },
+											"description": { "type": "string" }
+										},
+										"required": ["title"]
+									}
 								},
 								"priority": {
 									"type": "string",
