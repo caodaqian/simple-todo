@@ -33,6 +33,8 @@ interface UtoolsWindowLike {
 export type StickyWindowOpenResult = { ok: true } | { ok: false; reason: 'utools-unavailable' | 'create-failed' };
 
 let stickyWindow: BrowserWindowLike | null = null;
+let stickyWindowReady = false;
+let pendingInitPayload: StickyWindowInitPayload | null = null;
 
 const getStickyUrl = (): string => {
 	return 'sticky.html';
@@ -94,12 +96,17 @@ export const openStickyNoteWindow = (source: StickyNoteSource): StickyWindowOpen
 	if (canReuseWindow(stickyWindow)) {
 		try {
 			resizeStickyWindow(stickyWindow, utools);
+			if (!stickyWindowReady) {
+				pendingInitPayload = payload;
+				return { ok: true };
+			}
 			stickyWindow.webContents?.send?.('jianyue:sticky-source-updated', payload);
 			showStickyWindow(stickyWindow);
 			utools?.hideMainWindow?.(true);
 			return { ok: true };
 		} catch {
 			stickyWindow = null;
+			stickyWindowReady = false;
 		}
 	}
 
@@ -109,13 +116,26 @@ export const openStickyNoteWindow = (source: StickyNoteSource): StickyWindowOpen
 	}
 
 	const bounds = windowPreferenceService.resolveStickyWindowBounds(settingsService.getSettings(), utools);
+	stickyWindowReady = false;
+	pendingInitPayload = payload;
 	let win: BrowserWindowLike | null = null;
+	let loaded = false;
 	let initSent = false;
 	const sendInit = (): void => {
 		if (initSent) return;
 		if (!win?.webContents?.send) return;
-		win.webContents.send('window', payload);
+		win.webContents.send('window', pendingInitPayload ?? payload);
 		initSent = true;
+		pendingInitPayload = null;
+	};
+	const handleLoaded = (): void => {
+		loaded = true;
+		if (!win) return;
+		sendInit();
+		if (!initSent) return;
+		stickyWindowReady = initSent;
+		showStickyWindow(win);
+		utools.hideMainWindow?.(true);
 	};
 
 	try {
@@ -140,18 +160,14 @@ export const openStickyNoteWindow = (source: StickyNoteSource): StickyWindowOpen
 				preload: './preload/stickyWindowPreload.js',
 				zoomFactor: 1,
 			},
-		}, () => {
-			sendInit();
-			showStickyWindow(win);
-		});
+		}, handleLoaded);
 	} catch (error) {
 		console.error(error);
+		pendingInitPayload = null;
 		return { ok: false, reason: 'create-failed' };
 	}
 
-	sendInit();
-	showStickyWindow(win);
 	stickyWindow = win;
-	utools.hideMainWindow?.(true);
+	if (loaded) handleLoaded();
 	return { ok: true };
 };

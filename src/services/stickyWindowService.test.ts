@@ -60,6 +60,46 @@ describe('stickyWindowService', () => {
 		expect(hideMainWindow).toHaveBeenCalledWith(true);
 	});
 
+	it('sends the initial source after the custom window finishes loading', async () => {
+		let onLoaded: (() => void) | undefined;
+		let ready = false;
+		const delivered: unknown[] = [];
+		const send = vi.fn((_channel: string, payload: unknown) => {
+			if (ready) delivered.push(payload);
+		});
+		const createBrowserWindow = vi.fn((_url: string, _options: Record<string, unknown>, callback?: () => void) => {
+			onLoaded = callback;
+			return { show: vi.fn(), isDestroyed: () => false, webContents: { send } };
+		});
+		window.utools = { ...(window.utools ?? {}), createBrowserWindow } as unknown as typeof window.utools;
+		const { openStickyNoteWindow } = await import('./stickyWindowService');
+
+		expect(openStickyNoteWindow(source)).toEqual({ ok: true });
+		expect(delivered).toHaveLength(0);
+		ready = true;
+		onLoaded?.();
+		expect(delivered).toEqual([expect.objectContaining({ source: expect.objectContaining({ title: '今天' }) })]);
+	});
+
+	it('uses the latest source if the sticky button is pressed again while the window loads', async () => {
+		let onLoaded: (() => void) | undefined;
+		const send = vi.fn();
+		const createBrowserWindow = vi.fn((_url: string, _options: Record<string, unknown>, callback?: () => void) => {
+			onLoaded = callback;
+			return { show: vi.fn(), isDestroyed: () => false, webContents: { send } };
+		});
+		window.utools = { ...(window.utools ?? {}), createBrowserWindow } as unknown as typeof window.utools;
+		const { openStickyNoteWindow } = await import('./stickyWindowService');
+
+		openStickyNoteWindow(source);
+		openStickyNoteWindow({ ...source, title: '最近7天', section: 'week' });
+		expect(createBrowserWindow).toHaveBeenCalledTimes(1);
+		expect(send).not.toHaveBeenCalled();
+		onLoaded?.();
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(send).toHaveBeenCalledWith('window', expect.objectContaining({ source: expect.objectContaining({ title: '最近7天' }) }));
+	});
+
 	it('sends a structured-cloneable payload when the source contains reactive filters', async () => {
 		const send = vi.fn((_: string, payload: unknown) => {
 			structuredClone(payload);
