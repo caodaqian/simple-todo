@@ -3,6 +3,7 @@ import { createApp, defineComponent, h, nextTick, ref } from 'vue';
 import luteSource from 'vditor/dist/js/lute/lute.min.js?raw';
 import localeSource from 'vditor/dist/js/i18n/zh_CN.js?raw';
 import iconsSource from 'vditor/dist/js/icons/ant.js?raw';
+import highlightSource from 'vditor/dist/js/highlight.js/highlight.min.js?raw';
 import { taskService } from '../services/taskService';
 import { templateService } from '../services/templateService';
 import type { Task, TaskTemplate } from '../types/task';
@@ -49,6 +50,7 @@ const pasteText = (input: HTMLElement, text: string): Event => {
 beforeAll(() => {
 	window.eval(luteSource);
 	window.eval(localeSource);
+	window.eval(highlightSource);
 	vi.stubGlobal('Lute', (window as unknown as { Lute: unknown }).Lute);
 });
 
@@ -205,7 +207,7 @@ beforeEach(() => {
 		selection.addRange(range);
 		return true;
 	}) });
-	for (const id of ['vditorLuteScript', 'vditorI18nScriptzh_CN', 'vditorIconScript']) {
+	for (const id of ['vditorLuteScript', 'vditorI18nScriptzh_CN', 'vditorIconScript', 'vditorHljsScript']) {
 		if (document.getElementById(id)) continue;
 		const script = document.createElement('script');
 		script.id = id;
@@ -251,6 +253,38 @@ describe('TaskEditor 自动保存', () => {
 		} finally {
 			if (previousTheme === undefined) delete document.documentElement.dataset.theme;
 			else document.documentElement.dataset.theme = previousTheme;
+		}
+	});
+
+	it('编辑 JSON 代码块实时着色且保存导出不混入高亮标记', async () => {
+		vi.stubGlobal('Highlight', class extends Set<AbstractRange> {
+			constructor(...ranges: AbstractRange[]) { super(ranges); }
+		});
+		vi.stubGlobal('CSS', { highlights: new Map<string, Set<Range>>() });
+		try {
+			const markdown = '```json\n{"name":"任务","count":2,"done":false}\n```';
+			const task = taskService.create({ title: '代码高亮', status: 'todo', priority: 'medium', tags: [], group: '', description: markdown });
+			const editor = await mountEditor(task);
+			await vi.waitFor(() => expect(CSS.highlights.get('jianyue-code-property')?.size).toBeGreaterThan(0));
+			const code = editor.querySelector<HTMLElement>('.vditor-ir__marker--pre > code')!;
+			expect(code.querySelector('span')).toBeNull();
+			code.textContent = '{"name":"修改","count":42,"done":true}\n';
+			code.focus();
+			const range = document.createRange();
+			range.setStart(code.firstChild!, 10);
+			range.collapse(true);
+			window.getSelection()!.removeAllRanges();
+			window.getSelection()!.addRange(range);
+			code.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '改' }));
+			await vi.waitFor(() => expect([...(CSS.highlights.get('jianyue-code-number') ?? [])].map((range) => range.toString())).toContain('42'));
+			editor.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click();
+			expect(taskService.getById(task.id)?.description).toBe('```json\n{"name":"修改","count":42,"done":true}\n```\n');
+			expect(taskService.exportTasks()).not.toMatch(/hljs-|jianyue-code-|contenteditable/);
+			while (mounts.length) mounts.pop()?.();
+			expect(CSS.highlights.has('jianyue-code-number')).toBe(false);
+		} finally {
+			while (mounts.length) mounts.pop()?.();
+			vi.unstubAllGlobals();
 		}
 	});
 

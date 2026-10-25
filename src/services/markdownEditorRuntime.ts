@@ -3,6 +3,7 @@ import 'vditor/dist/index.css';
 import localeUrl from 'vditor/dist/js/i18n/zh_CN.js?url';
 import iconsUrl from 'vditor/dist/js/icons/ant.js?url';
 import luteUrl from 'vditor/dist/js/lute/lute.min.js?url';
+import highlightUrl from 'vditor/dist/js/highlight.js/highlight.min.js?url';
 
 const pendingScripts = new Map<string, Promise<void>>();
 
@@ -27,6 +28,7 @@ const loadScript = (id: string, src: string): Promise<void> => {
 	return promise;
 };
 
+export const loadCodeHighlightRuntime = (): Promise<void> => loadScript('vditorHljsScript', highlightUrl);
 
 export const loadMarkdownEditorRuntime = async (): Promise<typeof Vditor> => {
 	const [module] = await Promise.all([

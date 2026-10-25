@@ -3,7 +3,8 @@ import { Bold, Code, CodeXml, Heading, Italic, Link, List, ListOrdered, Quote, R
 import { createVNode, nextTick, onBeforeUnmount, onMounted, ref, render, watch, type Component } from 'vue';
 import type Vditor from 'vditor';
 import { buildMarkdownLink, isSingleHttpUrl } from '../services/linkPasteService';
-import { loadMarkdownEditorRuntime } from '../services/markdownEditorRuntime';
+import { loadCodeHighlightRuntime, loadMarkdownEditorRuntime } from '../services/markdownEditorRuntime';
+import { createCodeHighlighter, type CodeHighlighter } from '../services/codeHighlightService';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{
@@ -20,6 +21,32 @@ let instance: Vditor | null = null;
 let composing = false;
 let disposed = false;
 let themeObserver: MutationObserver | null = null;
+let codeObserver: MutationObserver | null = null;
+let codeHighlighter: CodeHighlighter | null = null;
+let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+let highlightLoading = false;
+
+const scheduleCodeHighlight = (): void => {
+	if (disposed || composing || !ready.value) return;
+	if (!codeHighlighter) {
+		if (highlightLoading || !host.value?.querySelector('.vditor-ir__marker--pre > code')) return;
+		highlightLoading = true;
+		void loadCodeHighlightRuntime().then(() => {
+			if (disposed || !host.value) return;
+			codeHighlighter = createCodeHighlighter(host.value);
+			scheduleCodeHighlight();
+		}).catch(() => {
+			// Highlighting is optional; offline/resource failures must not block editing.
+		}).finally(() => { highlightLoading = false; });
+		return;
+	}
+	if (highlightTimer) clearTimeout(highlightTimer);
+	highlightTimer = setTimeout(() => {
+		highlightTimer = null;
+		if (!disposed && !composing) codeHighlighter?.refresh();
+	}, 80);
+};
+
 interface PendingLink {
 	url: string;
 	start: number;
@@ -107,6 +134,7 @@ const handleInput = (): void => { flush(); };
 const handleCompositionEnd = (): void => {
 	composing = false;
 	flush();
+	scheduleCodeHighlight();
 };
 
 const handlePaste = (event: ClipboardEvent): void => {
@@ -226,7 +254,11 @@ onMounted(async () => {
 				input?.setAttribute('aria-label', '任务描述');
 				input?.setAttribute('aria-multiline', 'true');
 				input?.addEventListener('click', handleLinkClick, true);
-
+				if (input) {
+					codeObserver = new MutationObserver(scheduleCodeHighlight);
+					codeObserver.observe(input, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+				}
+				scheduleCodeHighlight();
 				syncTheme();
 			},
 		});
@@ -243,6 +275,9 @@ onBeforeUnmount(() => {
 	disposed = true;
 	closeLinkMenu();
 	themeObserver?.disconnect();
+	codeObserver?.disconnect();
+	if (highlightTimer) clearTimeout(highlightTimer);
+	codeHighlighter?.destroy();
 	host.value?.querySelector<HTMLElement>('.vditor-ir [contenteditable="true"]')?.removeEventListener('click', handleLinkClick, true);
 	if (ready.value && instance) {
 		clearTimeout(instance.vditor.ir?.processTimeoutId);
@@ -356,4 +391,16 @@ defineExpose({ flush, focus });
 @media (max-width: 600px) {
 	.markdown-editor :deep(.vditor-ir .vditor-reset) { min-height: 200px; }
 }
+</style>
+
+<style>
+.markdown-editor ::highlight(jianyue-code-property) { color: var(--ctp-blue); }
+.markdown-editor ::highlight(jianyue-code-string) { color: var(--ctp-green); }
+.markdown-editor ::highlight(jianyue-code-number) { color: var(--ctp-peach); }
+.markdown-editor ::highlight(jianyue-code-keyword) { color: var(--ctp-mauve); }
+.markdown-editor ::highlight(jianyue-code-comment) { color: var(--color-text-muted); }
+.markdown-editor ::highlight(jianyue-code-function) { color: var(--ctp-yellow); }
+.markdown-editor ::highlight(jianyue-code-type) { color: var(--ctp-teal); }
+.markdown-editor ::highlight(jianyue-code-variable) { color: var(--ctp-flamingo); }
+.markdown-editor ::highlight(jianyue-code-punctuation) { color: var(--color-text-secondary); }
 </style>
