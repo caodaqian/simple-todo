@@ -92,6 +92,16 @@ const createOutboxMock = (): WebhookOutboxService => ({
 });
 
 describe('webhookDispatchService', () => {
+	it('任务提醒和完成事件传递原始 Markdown 而非展示 HTML', () => {
+		const service = createWebhookDispatchService({
+			outbox: createOutboxMock(), clock: () => 4_000, sendEvent: vi.fn(), getKeyword: vi.fn(),
+		});
+		const description = '## 计划\n\n**重点** 与 [文档](https://example.com)\n\n- 第一步';
+		const task = makeTask({ description, status: 'done', completedAt: 3_000 });
+		expect(service.createDueEvent(task, 1_500).payload.task.description).toBe(description);
+		expect(service.createCompletedEvent(task).payload.task.description).toBe(description);
+	});
+
 	it('creates a stable detached due event from the task deadline', () => {
 		const service = createWebhookDispatchService({
 			outbox: createOutboxMock(),

@@ -10,6 +10,7 @@
     "dompurify": "^3.4.11",
     "lucide-vue-next": "^1.0.0",
     "marked": "^18.0.5",
+    "vditor": "^4.0.1",
     "vue": "^3.5.13"
   },
   "devDependencies": {

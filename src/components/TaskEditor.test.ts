@@ -1,11 +1,56 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createApp, nextTick } from 'vue';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createApp, defineComponent, h, nextTick, ref } from 'vue';
+import luteSource from 'vditor/dist/js/lute/lute.min.js?raw';
+import localeSource from 'vditor/dist/js/i18n/zh_CN.js?raw';
+import iconsSource from 'vditor/dist/js/icons/ant.js?raw';
 import { taskService } from '../services/taskService';
 import { templateService } from '../services/templateService';
 import type { Task, TaskTemplate } from '../types/task';
 import TaskEditor from './TaskEditor.vue';
 
 const mounts: Array<() => void> = [];
+const innerTextDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText');
+
+const getDescriptionInput = async (root: ParentNode): Promise<HTMLElement> => {
+	await vi.waitFor(() => expect(root.querySelector('.vditor-ir [contenteditable="true"]')).not.toBeNull());
+	return root.querySelector<HTMLElement>('.vditor-ir [contenteditable="true"]')!;
+};
+
+const writeDescription = (input: HTMLElement, text: string): void => {
+	const paragraph = document.createElement('p');
+	paragraph.dataset.block = '0';
+	paragraph.textContent = text;
+	input.replaceChildren(paragraph);
+	input.dispatchEvent(new Event('input', { bubbles: true }));
+};
+
+const selectDescription = (input: HTMLElement, offset?: number): void => {
+	input.focus();
+	const range = document.createRange();
+	if (offset !== undefined && input.querySelector('p')?.firstChild) {
+		range.setStart(input.querySelector('p')!.firstChild!, offset);
+	} else {
+		range.selectNodeContents(input);
+	}
+	range.collapse(offset === undefined);
+	window.getSelection()!.removeAllRanges();
+	window.getSelection()!.addRange(range);
+};
+
+const pasteText = (input: HTMLElement, text: string): Event => {
+	const event = new Event('paste', { bubbles: true, cancelable: true });
+	Object.defineProperty(event, 'clipboardData', { value: {
+		files: [], items: [], types: ['text/plain'], getData: (type: string) => type === 'text/plain' ? text : '',
+	} });
+	input.dispatchEvent(event);
+	return event;
+};
+
+beforeAll(() => {
+	window.eval(luteSource);
+	window.eval(localeSource);
+	vi.stubGlobal('Lute', (window as unknown as { Lute: unknown }).Lute);
+});
 
 describe('TaskEditor three-level navigation', () => {
 	it('shows the child input without a third-level hint for a root task', async () => {
@@ -115,7 +160,6 @@ describe('TaskEditor three-level navigation', () => {
 	});
 });
 
-
 const mountEditor = async (task?: Task, onUpdateModelValue?: (value: boolean) => void): Promise<HTMLElement> => {
 	const root = document.createElement('div');
 	document.body.append(root);
@@ -128,10 +172,45 @@ const mountEditor = async (task?: Task, onUpdateModelValue?: (value: boolean) =>
 	await nextTick();
 	const editor = document.body.querySelector<HTMLElement>('.task-editor');
 	if (!editor) throw new Error('Task editor did not mount');
+	await vi.waitFor(() => expect(editor.querySelector('.vditor-ir [contenteditable="true"]')).not.toBeNull());
 	return editor;
 };
 
 beforeEach(() => {
+	Object.defineProperty(HTMLElement.prototype, 'innerText', {
+		configurable: true,
+		get() { return this.textContent ?? ''; },
+		set(value: string) { this.textContent = value; },
+	});
+	const append = document.head.append.bind(document.head);
+	vi.spyOn(document.head, 'append').mockImplementation((...nodes: Array<Node | string>) => {
+		append(...nodes);
+		for (const node of nodes) {
+			if (!(node instanceof HTMLScriptElement) || !node.src.includes('/icons/ant.js')) continue;
+			queueMicrotask(() => { window.eval(iconsSource); node.dispatchEvent(new Event('load')); });
+		}
+	});
+	Object.defineProperty(document, 'execCommand', { configurable: true, value: vi.fn((command: string, _ui: boolean, value: string) => {
+		if (command !== 'insertHTML' && command !== 'insertText') return false;
+		const selection = window.getSelection();
+		if (!selection?.rangeCount) return false;
+		const range = selection.getRangeAt(0);
+		range.deleteContents();
+		const fragment = command === 'insertHTML' ? range.createContextualFragment(value) : document.createTextNode(value);
+		const last = fragment.lastChild ?? fragment;
+		range.insertNode(fragment);
+		range.setStartAfter(last);
+		range.collapse(true);
+		selection.removeAllRanges();
+		selection.addRange(range);
+		return true;
+	}) });
+	for (const id of ['vditorLuteScript', 'vditorI18nScriptzh_CN', 'vditorIconScript']) {
+		if (document.getElementById(id)) continue;
+		const script = document.createElement('script');
+		script.id = id;
+		document.head.append(script);
+	}
 	Object.defineProperty(window, 'utools', {
 		configurable: true,
 		value: {
@@ -150,9 +229,392 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	vi.useRealTimers();
 	while (mounts.length > 0) mounts.pop()?.();
 	document.body.innerHTML = '';
 	vi.restoreAllMocks();
+	if (innerTextDescriptor) Object.defineProperty(HTMLElement.prototype, 'innerText', innerTextDescriptor);
+	else Reflect.deleteProperty(HTMLElement.prototype, 'innerText');
+});
+
+describe('TaskEditor 自动保存', () => {
+	it('描述编辑器跟随项目的 mocha 与 latte 主题切换', async () => {
+		const previousTheme = document.documentElement.dataset.theme;
+		try {
+			document.documentElement.dataset.theme = 'mocha';
+			const editor = await mountEditor();
+			await vi.waitFor(() => expect(editor.querySelector('.markdown-editor__surface')?.classList.contains('vditor--dark')).toBe(true));
+			document.documentElement.dataset.theme = 'latte';
+			await vi.waitFor(() => expect(editor.querySelector('.markdown-editor__surface')?.classList.contains('vditor--dark')).toBe(false));
+			document.documentElement.dataset.theme = 'mocha';
+			await vi.waitFor(() => expect(editor.querySelector('.markdown-editor__surface')?.classList.contains('vditor--dark')).toBe(true));
+		} finally {
+			if (previousTheme === undefined) delete document.documentElement.dataset.theme;
+			else document.documentElement.dataset.theme = previousTheme;
+		}
+	});
+
+	it('描述只有一个即时渲染输入区，不提供源码或模式切换', async () => {
+		const editor = await mountEditor();
+		expect(editor.querySelectorAll('.vditor-ir [contenteditable="true"]')).toHaveLength(1);
+		expect(editor.querySelector('.markdown-editor__modes')).toBeNull();
+		expect(editor.querySelector('#task-description-input')).toBeNull();
+		for (const textarea of editor.querySelectorAll('.markdown-editor textarea')) {
+			expect(getComputedStyle(textarea).display).toBe('none');
+		}
+		expect(editor.querySelector('.vditor-toolbar svg.lucide')).not.toBeNull();
+	});
+
+	it('排版后的内容保存、导出、导入均为标准 Markdown 而非编辑器 DOM', async () => {
+		const task = taskService.create({ title: '格式流转', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		const editor = await mountEditor(task);
+		const input = editor.querySelector<HTMLElement>('.vditor-ir [contenteditable="true"]')!;
+		const lute = (window as unknown as { Lute: { New(): { Md2VditorIRDOM(markdown: string): string } } }).Lute.New();
+		input.innerHTML = lute.Md2VditorIRDOM('## 执行计划\n\n**重点**与[文档](https://example.com/docs)\n\n- 第一步\n\n```js\nconst n = 1;\n```');
+		editor.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click();
+		const description = taskService.getById(task.id)!.description;
+		expect(description).toContain('## 执行计划');
+		expect(description).toContain('**重点**');
+		expect(description).toContain('[文档](https://example.com/docs)');
+		expect(description).toMatch(/[-*] 第一步/);
+		expect(description).toContain('```js\nconst n = 1;');
+		expect(description).not.toMatch(/data-block|contenteditable|vditor|<h2|<strong/);
+		const exported = taskService.exportTasks();
+		expect((JSON.parse(exported) as Task[]).find((item) => item.id === task.id)?.description).toBe(description);
+		taskService.delete(task.id);
+		expect(taskService.importTasks(exported).importedCount).toBeGreaterThan(0);
+		expect(taskService.getById(task.id)?.description).toBe(description);
+	});
+
+	it('打开任务后可直接编辑排版后的描述', async () => {
+		const task = taskService.create({ title: '即时编辑', status: 'todo', priority: 'medium', tags: [], group: '', description: '## 执行计划\n\n开始准备' });
+		const editor = await mountEditor(task);
+		await vi.waitFor(() => {
+			expect(editor.querySelector('.desc-card [contenteditable="true"]')).not.toBeNull();
+		});
+		expect(editor.querySelector('.desc-card h2')?.textContent).toContain('执行计划');
+	});
+
+	it('只查看不改写旧 Markdown，修改标题仍保留原描述字节', async () => {
+		vi.useFakeTimers();
+		const raw = '标题\n====\n\n* 一项\n* 另一项\n\n原文末尾没有换行';
+		const task = taskService.create({ title: '保留原文', status: 'todo', priority: 'medium', tags: [], group: '', description: raw });
+		const save = vi.spyOn(taskService, 'saveTask');
+		const editor = await mountEditor(task);
+		expect(editor.querySelector('.vditor-ir h1')?.textContent).toContain('标题');
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(save).not.toHaveBeenCalled();
+		const title = editor.querySelector<HTMLInputElement>('#task-editor-title-input')!;
+		title.value = '仅修改标题';
+		title.dispatchEvent(new Event('input', { bubbles: true }));
+		await nextTick();
+		editor.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click();
+		expect(taskService.getById(task.id)?.description).toBe(raw);
+	});
+
+	it('关闭前同步获取即时渲染中尚未回调的最后输入', async () => {
+		const task = taskService.create({ title: '即时保存', status: 'todo', priority: 'medium', tags: [], group: '', description: '旧内容' });
+		const editor = await mountEditor(task);
+		editor.querySelector('.vditor-ir p')!.textContent = '最后一笔输入';
+		editor.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click();
+		expect(taskService.getById(task.id)?.description).toContain('最后一笔输入');
+	});
+
+	it('组合输入期间不关闭，组词完成后可立即保存', async () => {
+		const task = taskService.create({ title: '中文输入', status: 'todo', priority: 'medium', tags: [], group: '', description: '原文' });
+		const updates: boolean[] = [];
+		const editor = await mountEditor(task, (value) => updates.push(value));
+		const input = await getDescriptionInput(editor);
+		selectDescription(input, 0);
+		input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+		input.querySelector('p')!.textContent = '中文组词';
+		selectDescription(input, 4);
+		input.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }));
+		editor.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click();
+		expect(updates).toEqual([]);
+		expect(taskService.getById(task.id)?.description).toBe('原文');
+		input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+		editor.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click();
+		expect(updates).toEqual([false]);
+		expect(taskService.getById(task.id)?.description).toBe('中文组词\n');
+	});
+
+	it('即时渲染粘贴 URL 后可使用获取的标题并保存 Markdown 链接', async () => {
+		const task = taskService.create({ title: '链接输入', status: 'todo', priority: 'medium', tags: [], group: '', description: '资料' });
+		const editor = await mountEditor(task);
+		const input = editor.querySelector<HTMLElement>('.vditor-ir [contenteditable="true"]')!;
+		input.focus();
+		const range = document.createRange();
+		range.selectNodeContents(input.querySelector('p')!);
+		range.collapse(false);
+		window.getSelection()!.removeAllRanges();
+		window.getSelection()!.addRange(range);
+		const paste = new Event('paste', { bubbles: true, cancelable: true });
+		Object.defineProperty(paste, 'clipboardData', { value: { files: [], items: [], types: ['text/plain'], getData: (type: string) => type === 'text/plain' ? 'https://example.com/docs' : '' } });
+		input.dispatchEvent(paste);
+		await nextTick();
+		await Promise.resolve();
+		expect(editor.querySelector('.link-paste-menu')).not.toBeNull();
+		editor.querySelector<HTMLButtonElement>('.link-paste-menu .btn-ghost')!.click();
+		await nextTick();
+		expect(editor.querySelector<HTMLInputElement>('#link-label-input')?.value).toBe('Example Site');
+		editor.querySelector<HTMLButtonElement>('.link-paste-menu .btn-primary')!.click();
+		await nextTick();
+		editor.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click();
+		expect(taskService.getById(task.id)?.description).toContain('[Example Site](https://example.com/docs)');
+	});
+
+	it('保存失败时不继续改变任务状态', async () => {
+		const task = taskService.create({ title: '操作屏障', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		const editor = await mountEditor(task);
+		const title = editor.querySelector<HTMLInputElement>('#task-editor-title-input')!;
+		title.value = '尚未保存';
+		title.dispatchEvent(new Event('input', { bubbles: true }));
+		await nextTick();
+		vi.spyOn(taskService, 'saveTask').mockImplementation(() => { throw new Error('写入失败'); });
+		editor.querySelector<HTMLButtonElement>('button[aria-label^="当前状态"]')!.click();
+		expect(taskService.getById(task.id)?.status).toBe('todo');
+	});
+
+	it('删除有未保存输入的任务后关闭而不尝试重新保存已删任务', async () => {
+		const task = taskService.create({ title: '删除屏障', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		const updates: boolean[] = [];
+		const editor = await mountEditor(task, (value) => updates.push(value));
+		const title = editor.querySelector<HTMLInputElement>('#task-editor-title-input')!;
+		title.value = '即将删除';
+		title.dispatchEvent(new Event('input', { bubbles: true }));
+		await nextTick();
+		vi.spyOn(window, 'confirm').mockReturnValue(true);
+		editor.querySelector<HTMLButtonElement>('[aria-label="更多任务操作"]')!.click();
+		await nextTick();
+		Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent?.includes('删除'))!.click();
+		expect(taskService.getById(task.id)).toBeNull();
+		expect(updates).toEqual([false]);
+	});
+
+	it('新建草稿可本地重排，创建后保留排列而取消不自动创建', async () => {
+		vi.spyOn(templateService, 'buildDraft').mockReturnValue({
+			task: { title: '草稿顺序验收', status: 'todo', priority: 'medium', tags: [], group: '', description: '' },
+			children: ['第一步', '第二步'].map((title) => ({ title, status: 'todo', priority: 'medium', tags: [], group: '', description: '' })),
+		});
+		const root = document.createElement('div');
+		document.body.append(root);
+		const app = createApp(TaskEditor, { modelValue: true, initialTemplateId: 'draft-template' });
+		app.mount(root);
+		mounts.push(() => { app.unmount(); root.remove(); });
+		await nextTick();
+		const editor = document.querySelector('.task-editor')!;
+		const controls = editor.querySelectorAll('[data-task-order-id]');
+		expect(controls).toHaveLength(2);
+		controls[1]!.querySelector<HTMLButtonElement>('[title="上移"]')!.click();
+		await nextTick();
+		expect(taskService.getAll().some((task) => task.title === '草稿顺序验收')).toBe(false);
+		Array.from(editor.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent?.trim() === '创建任务')!.click();
+		await nextTick();
+		const created = taskService.getAll().find((task) => task.title === '草稿顺序验收')!;
+		expect(taskService.getChildTasks(created.id).map((task) => task.title)).toEqual(['第二步', '第一步']);
+	});
+
+	it('同任务外部更新状态时合并本地未保存描述而不覆盖新状态', async () => {
+		vi.useFakeTimers();
+		const current = ref(taskService.create({ title: '并发更新', status: 'todo', priority: 'medium', tags: [], group: '', description: '原描述' }));
+		const root = document.createElement('div');
+		document.body.append(root);
+		const app = createApp({ setup: () => () => h(TaskEditor, { modelValue: true, task: current.value, onSaved: (task) => { current.value = task; } }) });
+		app.mount(root);
+		mounts.push(() => { app.unmount(); root.remove(); });
+		await nextTick();
+		const input = await getDescriptionInput(document.body);
+		writeDescription(input, '本地描述');
+		await nextTick();
+		await vi.advanceTimersByTimeAsync(10);
+		current.value = taskService.update(current.value.id, { status: 'doing' })!;
+		await nextTick();
+		document.querySelector<HTMLButtonElement>('.task-editor [aria-label="关闭"]')!.click();
+		expect(taskService.getById(current.value.id)?.description).toBe('本地描述\n');
+		expect(taskService.getById(current.value.id)?.status).toBe('doing');
+	});
+
+	it('详情中调整子任务顺序时先保存父任务草稿', async () => {
+		const task = taskService.create({ title: '父任务', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		const first = taskService.addSubtask(task.id, '第一项')!;
+		const second = taskService.addSubtask(task.id, '第二项')!;
+		const editor = await mountEditor(taskService.getById(task.id)!);
+		const title = editor.querySelector<HTMLInputElement>('#task-editor-title-input')!;
+		title.value = '调整前保存';
+		title.dispatchEvent(new Event('input', { bubbles: true }));
+		await nextTick();
+		const control = editor.querySelector(`[data-task-order-id="${second.id}"]`);
+		expect(control).not.toBeNull();
+		control?.querySelector<HTMLButtonElement>('[title="上移"]')?.click();
+		await nextTick();
+		expect(taskService.getById(task.id)?.title).toBe('调整前保存');
+		expect(taskService.getChildTasks(task.id).map((child) => child.id)).toEqual([second.id, first.id]);
+	});
+
+	it('立即关闭时保存尚未到防抖时间的输入', async () => {
+		vi.useFakeTimers();
+		const task = taskService.create({ title: '关闭前', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		const updates: boolean[] = [];
+		const editor = await mountEditor(task, (value) => updates.push(value));
+		const title = editor.querySelector<HTMLInputElement>('#task-editor-title-input')!;
+		title.value = '关闭后也要保留';
+		title.dispatchEvent(new Event('input', { bubbles: true }));
+		await nextTick();
+		editor.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click();
+		expect(taskService.getById(task.id)?.title).toBe('关闭后也要保留');
+		expect(updates).toEqual([false]);
+	});
+
+	it('关闭时保存失败保留编辑器和输入', async () => {
+		const task = taskService.create({ title: '原标题', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
+		const updates: boolean[] = [];
+		const editor = await mountEditor(task, (value) => updates.push(value));
+		const title = editor.querySelector<HTMLInputElement>('#task-editor-title-input')!;
+		title.value = '未保存输入';
+		title.dispatchEvent(new Event('input', { bubbles: true }));
+		await nextTick();
+		vi.spyOn(taskService, 'saveTask').mockImplementation(() => { throw new Error('写入冲突'); });
+		editor.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click();
+		await nextTick();
+		expect(updates).toEqual([]);
+		expect(title.value).toBe('未保存输入');
+		expect(editor.textContent).toContain('写入冲突');
+	});
+
+	it('移除日程后实际清除截止时间并保留未改日程的时间精度', async () => {
+		vi.useFakeTimers();
+		const dueEnd = new Date(2026, 9, 21, 12, 30, 42, 123).getTime();
+		const task = taskService.create({ title: '有日程', status: 'todo', priority: 'medium', tags: [], group: '', description: '', dueEnd });
+		const editor = await mountEditor(task);
+		const title = editor.querySelector<HTMLInputElement>('#task-editor-title-input')!;
+		title.value = '只改标题';
+		title.dispatchEvent(new Event('input', { bubbles: true }));
+		await nextTick();
+		await vi.advanceTimersByTimeAsync(800);
+		expect(taskService.getById(task.id)?.dueEnd).toBe(dueEnd);
+		editor.querySelector<HTMLButtonElement>('.due-clear-btn')!.click();
+		await nextTick();
+		await vi.advanceTimersByTimeAsync(800);
+		expect(taskService.getById(task.id)?.dueEnd).toBeUndefined();
+	});
+
+	it('清空截止日期输入后点完成，会清除原来的截止日期和提醒', async () => {
+		const dueEnd = new Date(2026, 9, 21, 12, 30).getTime();
+		const task = taskService.create({ title: '待清除日期', status: 'todo', priority: 'medium', tags: [], group: '', description: '', dueEnd, reminderOffset: 15 });
+		const editor = await mountEditor(task);
+		const dueInput = editor.querySelector<HTMLInputElement>('[aria-label="截止时间"]')!;
+		dueInput.value = '';
+		dueInput.dispatchEvent(new Event('input', { bubbles: true }));
+		await nextTick();
+		expect(editor.querySelector('[aria-label="截止时间"]')).not.toBeNull();
+		dueInput.dispatchEvent(new Event('change', { bubbles: true }));
+		await nextTick();
+		expect(editor.textContent).toContain('添加截止时间');
+		editor.querySelector<HTMLButtonElement>('.task-editor-footer button')!.click();
+		await nextTick();
+		const saved = taskService.getById(task.id)!;
+		expect(saved.dueStart).toBeUndefined();
+		expect(saved.dueEnd).toBeUndefined();
+		expect(saved.reminderOffset).toBeUndefined();
+	});
+
+	it('任务详情提供清晰可见的清除截止日期入口', async () => {
+		const dueStart = new Date(2026, 9, 21, 9).getTime();
+		const dueEnd = new Date(2026, 9, 22, 18).getTime();
+		const task = taskService.create({ title: '跨天任务', status: 'todo', priority: 'medium', tags: [], group: '', description: '', dueStart, dueEnd, reminderOffset: 15 });
+		const editor = await mountEditor(task);
+		const clear = editor.querySelector<HTMLButtonElement>('.due-clear-btn')!;
+		expect(clear.textContent).toContain('清除截止日期');
+		clear.click();
+		await nextTick();
+		editor.querySelector<HTMLButtonElement>('.task-editor-footer button')!.click();
+		const saved = taskService.getById(task.id)!;
+		expect(saved.dueStart).toBeUndefined();
+		expect(saved.dueEnd).toBeUndefined();
+		expect(saved.reminderOffset).toBeUndefined();
+	});
+
+	it('保存后父视图刷新同一任务时保留描述输入框与焦点', async () => {
+		const task: Task = {
+			id: 'task-focus', title: '连续输入', status: 'todo', priority: 'medium', tags: [], group: '',
+			description: '原内容', subtasks: [], createdAt: 1, updatedAt: 1,
+		};
+		let savedTask = task;
+		vi.spyOn(taskService, 'saveTask').mockImplementation((input) => {
+			savedTask = { ...savedTask, title: input.title, description: input.description, updatedAt: 2 };
+			return savedTask;
+		});
+
+		const Parent = defineComponent({
+			setup() {
+				const currentTask = ref(task);
+				return () => h(TaskEditor, {
+					modelValue: true,
+					task: currentTask.value,
+					onSaved: (updated: Task) => { currentTask.value = { ...updated }; },
+				});
+			},
+		});
+		const root = document.createElement('div');
+		document.body.append(root);
+		const app = createApp(Parent);
+		app.mount(root);
+		mounts.push(() => {
+			app.unmount();
+			root.remove();
+		});
+		await nextTick();
+
+		vi.useFakeTimers();
+		const input = await getDescriptionInput(document.body);
+		writeDescription(input, '继续输入的内容');
+		selectDescription(input, 2);
+		await nextTick();
+		await vi.advanceTimersByTimeAsync(800);
+		await nextTick();
+
+		expect(savedTask.description).toBe('继续输入的内容\n');
+		expect(document.body.querySelector('.vditor-ir [contenteditable="true"]')).toBe(input);
+		expect(document.activeElement).toBe(input);
+		expect(window.getSelection()?.anchorOffset).toBe(2);
+		expect(window.getSelection()?.focusOffset).toBe(2);
+
+		writeDescription(input, '继续输入第二段');
+		await nextTick();
+		await vi.advanceTimersByTimeAsync(800);
+		expect(savedTask.description).toBe('继续输入第二段\n');
+		expect(document.activeElement).toBe(input);
+	});
+
+	it('切换任务或重新打开编辑器时显示对应描述', async () => {
+		const task = ref<Task>({
+			id: 'first', title: '第一项', status: 'todo', priority: 'medium', tags: [], group: '',
+			description: '第一项描述', subtasks: [], createdAt: 1, updatedAt: 1,
+		});
+		const visible = ref(true);
+		const root = document.createElement('div');
+		document.body.append(root);
+		const app = createApp({ setup: () => () => h(TaskEditor, { modelValue: visible.value, task: task.value }) });
+		app.mount(root);
+		mounts.push(() => { app.unmount(); root.remove(); });
+		await nextTick();
+		await getDescriptionInput(document.body);
+		expect(document.body.querySelector('.vditor-ir')?.textContent).toContain('第一项描述');
+
+		task.value = { ...task.value, id: 'second', title: '第二项', description: '第二项描述' };
+		await nextTick();
+		expect(document.body.querySelector('#task-description-input')).toBeNull();
+		await vi.waitFor(() => expect(document.body.querySelector('.vditor-ir')?.textContent).toContain('第二项描述'));
+
+		await getDescriptionInput(document.body);
+		visible.value = false;
+		await nextTick();
+		visible.value = true;
+		await nextTick();
+		expect(document.body.querySelector('#task-description-input')).toBeNull();
+		await vi.waitFor(() => expect(document.body.querySelector('.vditor-ir')?.textContent).toContain('第二项描述'));
+	});
 });
 
 describe('TaskEditor compact layout', () => {
@@ -309,16 +771,9 @@ describe('TaskEditor compact layout', () => {
 
 	it('offers a smart menu for a pasted URL and inserts the fetched page title', async () => {
 		const editor = await mountEditor();
-		editor.querySelector<HTMLElement>('.desc-preview')?.click();
-		await nextTick();
-		const textarea = editor.querySelector<HTMLTextAreaElement>('#task-description-input');
-		expect(textarea).not.toBeNull();
-		textarea!.focus();
-		textarea!.setSelectionRange(0, 0);
-		const clipboard = { getData: () => 'https://example.com/docs' } as unknown as DataTransfer;
-		const pasteEvent = new Event('paste', { bubbles: true, cancelable: true });
-		Object.defineProperty(pasteEvent, 'clipboardData', { value: clipboard });
-		textarea!.dispatchEvent(pasteEvent);
+		const input = await getDescriptionInput(editor);
+		selectDescription(input);
+		pasteText(input, 'https://example.com/docs');
 		await nextTick();
 		await Promise.resolve();
 
@@ -330,36 +785,58 @@ describe('TaskEditor compact layout', () => {
 		editor.querySelector<HTMLButtonElement>('.link-paste-menu .btn-primary')?.click();
 		await nextTick();
 
-		expect(textarea!.value).toBe('[文档](https://example.com/docs)');
+		expect(input.querySelector('[data-type="a"]')?.textContent).toContain('文档');
 	});
 
-	it('does not intercept pasted ordinary text', async () => {
+	it('普通文本粘贴由即时编辑器处理而不弹出链接菜单', async () => {
 		const editor = await mountEditor();
-		editor.querySelector<HTMLElement>('.desc-preview')?.click();
-		await nextTick();
-		const textarea = editor.querySelector<HTMLTextAreaElement>('#task-description-input')!;
-		const clipboard = { getData: () => '普通文本 https://example.com' } as unknown as DataTransfer;
-		const event = new Event('paste', { bubbles: true, cancelable: true });
-		Object.defineProperty(event, 'clipboardData', { value: clipboard });
-		textarea.dispatchEvent(event);
+		const input = await getDescriptionInput(editor);
+		selectDescription(input);
+		pasteText(input, '普通文本 https://example.com');
 
-		expect(event.defaultPrevented).toBe(false);
+		await vi.waitFor(() => expect(input.textContent).toContain('普通文本'));
 		expect(editor.querySelector('.link-paste-menu')).toBeNull();
+	});
+
+	it('在链接文本输入框粘贴 URL 不会改动描述', async () => {
+		const editor = await mountEditor();
+		const input = await getDescriptionInput(editor);
+		selectDescription(input);
+		pasteText(input, 'https://example.com/docs');
+		await nextTick();
+		const before = input.innerHTML;
+		editor.querySelector<HTMLButtonElement>('.link-paste-menu .btn-ghost')!.click();
+		await nextTick();
+		const labelPaste = new Event('paste', { bubbles: true, cancelable: true });
+		Object.defineProperty(labelPaste, 'clipboardData', { value: { getData: () => 'https://example.com/title' } });
+		editor.querySelector<HTMLInputElement>('#link-label-input')!.dispatchEvent(labelPaste);
+		expect(labelPaste.defaultPrevented).toBe(false);
+		expect(input.innerHTML).toBe(before);
+	});
+
+	it('继续输入后丢弃过时的链接标题结果', async () => {
+		let resolveTitle: (title: string) => void = () => {};
+		vi.mocked(window.services.fetchPageTitle).mockImplementationOnce(() => new Promise((resolve) => { resolveTitle = resolve; }));
+		const editor = await mountEditor();
+		const input = await getDescriptionInput(editor);
+		selectDescription(input);
+		pasteText(input, 'https://example.com/docs');
+		await nextTick();
+		writeDescription(input, 'https://example.com/docs 继续输入');
+		await nextTick();
+		resolveTitle('过时标题');
+		await Promise.resolve();
+		await nextTick();
+		expect(editor.querySelector('.link-paste-menu')).toBeNull();
+		expect(input.textContent).toBe('https://example.com/docs 继续输入');
 	});
 
 	it('opens the title input automatically when fetching a pasted URL title fails', async () => {
 		vi.mocked(window.services.fetchPageTitle).mockRejectedValueOnce(new Error('network error'));
 		const editor = await mountEditor();
-		editor.querySelector<HTMLElement>('.desc-preview')?.click();
-		await nextTick();
-		const textarea = editor.querySelector<HTMLTextAreaElement>('#task-description-input')!;
-		textarea.focus();
-		textarea.setSelectionRange(0, 0);
-		const pasteEvent = new Event('paste', { bubbles: true, cancelable: true });
-		Object.defineProperty(pasteEvent, 'clipboardData', {
-			value: { getData: () => 'https://example.com/docs' },
-		});
-		textarea.dispatchEvent(pasteEvent);
+		const descriptionInput = await getDescriptionInput(editor);
+		selectDescription(descriptionInput);
+		pasteText(descriptionInput, 'https://example.com/docs');
 		await nextTick();
 		await Promise.resolve();
 		await nextTick();
@@ -375,35 +852,35 @@ describe('TaskEditor compact layout', () => {
 		editor.querySelector<HTMLButtonElement>('.link-paste-menu .btn-primary')?.click();
 		await nextTick();
 
-		expect(textarea.value).toBe('[手动标题](https://example.com/docs)');
+		expect(descriptionInput.querySelector('[data-type="a"]')?.textContent).toContain('手动标题');
 	});
 
-	it('opens an https preview link in the system browser without entering edit mode', async () => {
+	it('Ctrl 点击即时渲染的网页链接使用系统浏览器打开', async () => {
 		const shellOpenExternal = vi.mocked(window.utools!.shellOpenExternal!);
 		const editor = await mountEditor({
 			id: 'task-1', title: '任务', status: 'todo', priority: 'medium', tags: [], group: '',
 			description: '[文档](https://example.com/docs)', subtasks: [], createdAt: 1, updatedAt: 1,
 		});
-		const link = editor.querySelector<HTMLAnchorElement>('.desc-preview a');
+		const link = editor.querySelector<HTMLElement>('.vditor-ir [data-type="a"]');
 		expect(link).not.toBeNull();
 
-		link?.click();
+		link?.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true, cancelable: true }));
 		await nextTick();
 
 		expect(shellOpenExternal).toHaveBeenCalledWith('https://example.com/docs');
 		expect(editor.querySelector('#task-description-input')).toBeNull();
 	});
 
-	it('does not open non-web preview links or enter edit mode', async () => {
+	it('即时渲染中的非网页链接不会交给外部浏览器', async () => {
 		const shellOpenExternal = vi.mocked(window.utools!.shellOpenExternal!);
 		const editor = await mountEditor({
 			id: 'task-1', title: '任务', status: 'todo', priority: 'medium', tags: [], group: '',
 			description: '[邮件](mailto:test@example.com)', subtasks: [], createdAt: 1, updatedAt: 1,
 		});
-		const link = editor.querySelector<HTMLAnchorElement>('.desc-preview a');
+		const link = editor.querySelector<HTMLElement>('.vditor-ir [data-type="a"]');
 		expect(link).not.toBeNull();
 
-		link?.click();
+		link?.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true, cancelable: true }));
 		await nextTick();
 
 		expect(shellOpenExternal).not.toHaveBeenCalled();

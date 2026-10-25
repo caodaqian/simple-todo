@@ -4,14 +4,13 @@
 import { useCompletionBlockedModal } from '../composables/useCompletionBlockedModal';
 import { useImeGuard } from '../composables/useImeGuard';
 import { getNextTaskStatus } from '../composables/useTaskQuickActions';
-import { buildMarkdownLink, isSingleHttpUrl } from '../services/linkPasteService';
-import { renderMarkdown } from '../services/markdownService';
 import { taskService, type AddSubtaskOverrides } from '../services/taskService';
 import { assertValidTaskParent, getDescendantIds, getTaskPath, MAX_TASK_LEVEL } from '../services/taskHierarchy';
 import { templateService } from '../services/templateService';
 import type { CreateTaskInput, RepeatRule, SaveTaskInput, Task, TaskPriority, TaskStatus, TaskTemplate, TaskTemplateDateRule } from '../types/task';
 import { getTaskDeadline, getTaskStart, normalizeAllDayDateRange, normalizeDateRange } from '../types/task';
 import AppIcon from './AppIcon.vue';
+import MarkdownEditor from './MarkdownEditor.vue';
 import PomodoroStartButton from './PomodoroStartButton.vue';
 import SmartTaskInput from './SmartTaskInput.vue';
 import TaskCompletionBlockedModal from './TaskCompletionBlockedModal.vue';
@@ -205,199 +204,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
     }
   };
 
-  // ─── Markdown 实时预览（单区域切换 + 防抖） ────────────────
-  // 编辑模式与预览模式共用同一区域：聚焦编辑、失焦后自动渲染预览。
-  // 渲染使用防抖，避免每次按键都执行 marked + DOMPurify。
-  const descEditing = ref(false);
-  const descPreviewHtml = ref('');
-  const descTextareaRef = ref<HTMLTextAreaElement | null>(null);
-  let descRenderTimer: ReturnType<typeof setTimeout> | null = null;
-  let descBlurTimer: ReturnType<typeof setTimeout> | null = null;
-  const DESC_RENDER_DEBOUNCE_MS = 300;
-  const DESC_BLUR_DELAY_MS = 220;
-
-  interface PendingLinkPaste {
-    url: string;
-    start: number;
-    end: number;
-  }
-
-  const linkMenuVisible = ref(false);
-  const linkMenuEditing = ref(false);
-  const linkTitleLoading = ref(false);
-  const linkLabelDraft = ref('');
-  const pendingLinkPaste = ref<PendingLinkPaste | null>(null);
-  const linkMenuRef = ref<HTMLElement | null>(null);
-  let linkTitleRequestId = 0;
-
-  const closeLinkMenu = (): void => {
-    linkMenuVisible.value = false;
-    linkMenuEditing.value = false;
-    linkTitleLoading.value = false;
-    pendingLinkPaste.value = null;
-    linkTitleRequestId += 1;
-    document.removeEventListener('pointerdown', handleLinkMenuOutsidePointer);
-    document.removeEventListener('keydown', handleLinkMenuKeydown);
-  };
-
-  const handleLinkMenuOutsidePointer = (event: PointerEvent): void => {
-    const target = event.target;
-    if (target instanceof Node && linkMenuRef.value?.contains(target)) return;
-    closeLinkMenu();
-  };
-
-  const handleLinkMenuKeydown = (event: KeyboardEvent): void => {
-    if (event.key !== 'Escape') return;
-    event.preventDefault();
-    closeLinkMenu();
-    void nextTick(() => descTextareaRef.value?.focus());
-  };
-
-  const replacePendingLink = (replacement: string): boolean => {
-    const pending = pendingLinkPaste.value;
-    const current = form.value.description;
-    if (!pending || current.slice(pending.start, pending.end) !== pending.url) {
-      closeLinkMenu();
-      return false;
-    }
-    form.value.description = current.slice(0, pending.start) + replacement + current.slice(pending.end);
-    closeLinkMenu();
-    void nextTick(() => {
-      const textarea = descTextareaRef.value;
-      if (!textarea) return;
-      const cursor = pending.start + replacement.length;
-      textarea.focus();
-      textarea.setSelectionRange(cursor, cursor);
-    });
-    return true;
-  };
-
-  const insertPendingLinkDirectly = (): void => {
-    const url = pendingLinkPaste.value?.url;
-    if (url) replacePendingLink(buildMarkdownLink(url, url));
-  };
-
-  const beginEditPendingLink = (): void => {
-    linkMenuEditing.value = true;
-    void nextTick(() => linkMenuRef.value?.querySelector<HTMLInputElement>('input')?.focus());
-  };
-
-  const confirmEditedPendingLink = (): void => {
-    const pending = pendingLinkPaste.value;
-    const label = linkLabelDraft.value.trim() || pending?.url;
-    if (pending && label) replacePendingLink(buildMarkdownLink(label, pending.url));
-  };
-
-  const openLinkMenu = (url: string, start: number, end: number): void => {
-    pendingLinkPaste.value = { url, start, end };
-    linkMenuVisible.value = true;
-    linkMenuEditing.value = false;
-    linkTitleLoading.value = true;
-    linkLabelDraft.value = url;
-    document.addEventListener('pointerdown', handleLinkMenuOutsidePointer);
-    document.addEventListener('keydown', handleLinkMenuKeydown);
-    const requestId = ++linkTitleRequestId;
-    void window.services.fetchPageTitle(url).then((title) => {
-      if (requestId !== linkTitleRequestId || !linkMenuVisible.value) return;
-      if (title) {
-        if (linkLabelDraft.value === url) linkLabelDraft.value = title;
-      } else if (linkLabelDraft.value === url) {
-        beginEditPendingLink();
-      }
-    }).catch(() => {
-      if (requestId === linkTitleRequestId && linkMenuVisible.value && linkLabelDraft.value === url) {
-        beginEditPendingLink();
-      }
-    }).finally(() => {
-      if (requestId === linkTitleRequestId) linkTitleLoading.value = false;
-    });
-  };
-
-  const handleDescriptionPaste = (event: ClipboardEvent): void => {
-    const text = event.clipboardData?.getData('text/plain') ?? '';
-    const url = isSingleHttpUrl(text);
-    const textarea = event.currentTarget as HTMLTextAreaElement;
-    if (!url || textarea.selectionStart === null || textarea.selectionEnd === null) return;
-    event.preventDefault();
-    const start = textarea.selectionStart;
-    const end = textarea.selectionEnd;
-    form.value.description = form.value.description.slice(0, start) + url + form.value.description.slice(end);
-    openLinkMenu(url, start, start + url.length);
-    void nextTick(() => {
-      textarea.focus();
-      textarea.setSelectionRange(start + url.length, start + url.length);
-    });
-  };
-
-  const computeDescHtml = (): string => {
-    if (!form.value.description.trim()) return '';
-    return renderMarkdown(form.value.description);
-  };
-
-  const flushDescRender = (): void => {
-    if (descRenderTimer) {
-      clearTimeout(descRenderTimer);
-      descRenderTimer = null;
-    }
-    descPreviewHtml.value = computeDescHtml();
-  };
-
-  const scheduleDescRender = (): void => {
-    if (descRenderTimer) clearTimeout(descRenderTimer);
-    descRenderTimer = setTimeout(() => {
-      descRenderTimer = null;
-      descPreviewHtml.value = computeDescHtml();
-    }, DESC_RENDER_DEBOUNCE_MS);
-  };
-
-  const enterDescEditing = async (): Promise<void> => {
-    if (descBlurTimer) {
-      clearTimeout(descBlurTimer);
-      descBlurTimer = null;
-    }
-    if (descEditing.value) return;
-    descEditing.value = true;
-    await nextTick();
-    descTextareaRef.value?.focus();
-  };
-
-  const scheduleLeaveDescEditing = (): void => {
-    if (descBlurTimer) clearTimeout(descBlurTimer);
-    descBlurTimer = setTimeout(() => {
-      descBlurTimer = null;
-      // 切回预览前立即刷新一次，确保预览为最新内容
-      flushDescRender();
-      descEditing.value = false;
-    }, DESC_BLUR_DELAY_MS);
-  };
-
-  const handleDescriptionPreviewClick = (event: MouseEvent): void => {
-    const preview = event.currentTarget;
-    const target = event.target;
-    const anchor = target instanceof Element ? target.closest('a') : null;
-    if (!(preview instanceof HTMLElement) || !anchor || !preview.contains(anchor)) {
-      void enterDescEditing();
-      return;
-    }
-
-    event.preventDefault();
-    event.stopPropagation();
-    const url = isSingleHttpUrl(anchor.getAttribute('href') ?? '');
-    if (url) window.utools?.shellOpenExternal?.(url);
-  };
-
-  watch(
-    () => form.value.description,
-    () => {
-      if (descEditing.value) {
-        scheduleDescRender();
-      } else {
-        flushDescRender();
-      }
-    },
-  );
-
-
+  const descriptionEditorRef = ref<InstanceType<typeof MarkdownEditor> | null>(null);
 
   // ─── 截止时间显示与解析 ───────────────────────────────────
   const formatDateInput = (ts: number): string => {
@@ -933,8 +740,6 @@ import TaskQuickActions from './TaskQuickActions.vue';
     showGroupSuggest.value = false;
     errorMessage.value = '';
     lastFlushedSnapshot = formSnapshot();
-    flushDescRender();
-    descEditing.value = false;
   };
 
   watch(
@@ -949,12 +754,10 @@ import TaskQuickActions from './TaskQuickActions.vue';
             for (const key of Object.keys(draft) as Array<keyof TaskEditorForm>) {
               if (JSON.stringify(draft[key]) !== JSON.stringify(baseline[key])) Object.assign(changes, { [key]: draft[key] });
             }
-            const wasEditingDescription = descEditing.value;
             const pendingTag = tagDraft.value;
             const pendingGroup = groupDraft.value;
             resetForm(task);
             Object.assign(form.value, changes);
-            descEditing.value = wasEditingDescription;
             tagDraft.value = pendingTag;
             groupDraft.value = pendingGroup;
           }
@@ -1303,6 +1106,10 @@ import TaskQuickActions from './TaskQuickActions.vue';
   // ─── 自动保存：编辑模式 800ms 防抖 ────────────────────
   const flushSave = (): boolean => {
     if (isFlushing) return false;
+    if (descriptionEditorRef.value?.flush() === false) {
+      errorMessage.value = '请完成当前输入后再保存';
+      return false;
+    }
     if (!currentTask.value || formSnapshot() === lastFlushedSnapshot) return true;
     const title = form.value.title.trim();
     if (!title) {
@@ -1362,9 +1169,6 @@ import TaskQuickActions from './TaskQuickActions.vue';
     if (props.modelValue) prepareToLeave();
     window.removeEventListener('keydown', handleEditorKeydown);
     removeTemplateMenuListeners();
-    closeLinkMenu();
-    if (descRenderTimer) clearTimeout(descRenderTimer);
-    if (descBlurTimer) clearTimeout(descBlurTimer);
     if (autoSaveTimer) {
       clearTimeout(autoSaveTimer);
       autoSaveTimer = null;
@@ -1377,6 +1181,10 @@ import TaskQuickActions from './TaskQuickActions.vue';
 
   // ─── 新建模式：手动创建 ──────────────────────────────
   const handleCreate = (): void => {
+    if (descriptionEditorRef.value?.flush() === false) {
+      errorMessage.value = '请完成当前输入后再保存';
+      return;
+    }
     const title = form.value.title.trim();
     if (!title) {
       errorMessage.value = '任务标题不能为空';
@@ -1553,35 +1361,9 @@ import TaskQuickActions from './TaskQuickActions.vue';
             <section class="content-card desc-card">
               <div class="section-heading tight">
                 <h3>描述</h3>
-                <span class="section-hint">Markdown · 点击预览可编辑</span>
               </div>
               <div class="desc-shell">
-                <label class="sr-only" for="task-description-input">任务描述</label>
-                <textarea v-if="descEditing" id="task-description-input" ref="descTextareaRef"
-                  v-model="form.description" rows="10" placeholder="支持 Markdown 文本输入，停止输入或失焦后自动预览" class="desc-textarea"
-                  @focus="enterDescEditing" @blur="scheduleLeaveDescEditing" @paste="handleDescriptionPaste" />
-                <div v-if="linkMenuVisible" ref="linkMenuRef" class="link-paste-menu" role="dialog" aria-label="插入 Markdown 链接">
-                  <div class="link-paste-menu__heading">检测到链接</div>
-                  <div class="link-paste-menu__url" :title="pendingLinkPaste?.url">{{ pendingLinkPaste?.url }}</div>
-                  <p v-if="linkTitleLoading" class="link-paste-menu__status">正在获取网页标题…</p>
-                  <template v-if="linkMenuEditing">
-                    <label class="sr-only" for="link-label-input">链接文本</label>
-                    <input id="link-label-input" v-model="linkLabelDraft" type="text" class="link-paste-menu__input" placeholder="链接文本" @keydown.enter.prevent="confirmEditedPendingLink" />
-                    <div class="link-paste-menu__actions">
-                      <button type="button" class="btn btn-primary" @click="confirmEditedPendingLink">插入</button>
-                      <button type="button" class="btn btn-ghost" @click="closeLinkMenu">取消</button>
-                    </div>
-                  </template>
-                  <div v-else class="link-paste-menu__actions">
-                    <button type="button" class="btn btn-primary" @click="insertPendingLinkDirectly">直接插入</button>
-                    <button type="button" class="btn btn-ghost" @click="beginEditPendingLink">编辑链接文本</button>
-                    <button type="button" class="btn btn-ghost" @click="closeLinkMenu">取消</button>
-                  </div>
-                </div>
-                <div v-if="!descEditing" class="desc-preview" :class="{ 'is-empty': !descPreviewHtml }" @click="handleDescriptionPreviewClick">
-                  <div v-if="descPreviewHtml" v-html="descPreviewHtml"></div>
-                  <p v-else class="desc-empty">点击此处添加描述（支持 Markdown）</p>
-                </div>
+                <MarkdownEditor :key="currentTask?.id ?? 'draft'" ref="descriptionEditorRef" v-model="form.description" />
               </div>
             </section>
 
@@ -2285,88 +2067,10 @@ import TaskQuickActions from './TaskQuickActions.vue';
     min-height: 34px;
   }
 
-  /* 描述：单区域切换式实时预览（编辑/预览共用同一区域） */
   .desc-shell {
     display: block;
     position: relative;
   }
-
-  .desc-textarea,
-  .desc-preview {
-    min-height: 260px;
-    max-height: min(48vh, 520px);
-    border-radius: var(--radius-md);
-    background: color-mix(in srgb, var(--color-bg-input) 92%, transparent);
-    border: 1px solid var(--color-border-subtle);
-    padding: var(--space-2) var(--space-3);
-    font-size: var(--text-sm);
-    overflow: auto;
-  }
-
-  .desc-textarea {
-    resize: vertical;
-    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-    line-height: 1.5;
-    width: 100%;
-  }
-
-  .link-paste-menu {
-    position: absolute;
-    z-index: var(--z-popover);
-    top: var(--space-3);
-    right: var(--space-3);
-    width: min(360px, calc(100% - var(--space-6)));
-    padding: var(--space-3);
-    border: 1px solid var(--color-border-strong, var(--color-border-subtle));
-    border-radius: var(--radius-md);
-    background: var(--color-bg-elevated, var(--color-bg));
-    box-shadow: var(--shadow-md);
-  }
-
-  .link-paste-menu__heading { font-weight: 600; font-size: var(--text-sm); }
-  .link-paste-menu__url,
-  .link-paste-menu__status { margin-top: var(--space-1); color: var(--color-text-muted); font-size: var(--text-xs); }
-  .link-paste-menu__url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .link-paste-menu__input { width: 100%; margin-top: var(--space-2); }
-  .link-paste-menu__actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); }
-
-  .desc-preview {
-    cursor: text;
-    transition: border-color 0.15s ease, background 0.15s ease;
-  }
-
-  .desc-preview:hover {
-    border-color: var(--color-border-strong, var(--color-border-subtle));
-    background: color-mix(in srgb, var(--color-bg-input) 80%, transparent);
-  }
-
-  .desc-preview.is-empty {
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
-  }
-
-  .desc-preview .desc-empty {
-    margin: 0;
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
-  }
-
-  .desc-preview :deep(h1),
-  .desc-preview :deep(h2),
-  .desc-preview :deep(h3) {
-    margin: 0.5em 0 0.3em;
-    font-size: 1.1em;
-    color: var(--color-text-primary);
-  }
-
-  .desc-preview :deep(p) { margin: 0.3em 0; }
-  .desc-preview :deep(ul),
-  .desc-preview :deep(ol) { padding-left: 1.5em; margin: 0.3em 0; }
-  .desc-preview :deep(code) { background: var(--overlay-medium); padding: 1px 4px; border-radius: 3px; font-size: 12px; }
-  .desc-preview :deep(pre) { background: var(--overlay-medium); padding: 8px; border-radius: var(--radius-sm); overflow-x: auto; }
-  .desc-preview :deep(a) { color: var(--color-accent); text-decoration: none; }
-  .desc-preview :deep(blockquote) { border-left: 3px solid var(--color-accent); padding-left: 10px; margin: 0.5em 0; color: var(--color-text-secondary); }
 
   .subtask-create-panel {
     display: flex;

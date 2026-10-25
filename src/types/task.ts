@@ -45,6 +45,7 @@ export interface Task {
 	priority: TaskPriority;
 	tags: string[];
 	group: string;
+	/** 标准 Markdown 原文；仅展示时渲染为 HTML，不存储编辑器内部 DOM。 */
 	description: string;
 	/** @deprecated 子任务已迁移为扁平 Task；保留用于读取历史嵌套数据。 */
 	subtasks: Subtask[];

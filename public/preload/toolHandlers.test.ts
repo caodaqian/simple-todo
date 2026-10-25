@@ -823,8 +823,9 @@ describe('toolHandlers – pure logic', () => {
 	});
 
 	describe('todo_export_tasks', () => {
-		it('writes JSON to downloads dir and returns filePath and count', () => {
-			seedTask(db, { id: 'e1', title: '导出' });
+		it('writes JSON to downloads dir and preserves Markdown descriptions', () => {
+			const markdown = '## 计划\n\n**重点** 与 [文档](https://example.com)\n\n```js\nconst n = 1;\n```';
+			seedTask(db, { id: 'e1', title: '导出', description: markdown });
 			seedTask(db, { id: 'e2', title: '我' });
 			let writtenPath: string | null = null;
 			let writtenContent: string | null = null;
@@ -845,6 +846,7 @@ describe('toolHandlers – pure logic', () => {
 			expect(r.count).toBe(2);
 			expect(writtenPath).toBe('/tmp/dl/my.json');
 			expect(writtenContent).toContain('导出');
+			expect((JSON.parse(writtenContent!) as Task[]).find((task) => task.id === 'e1')?.description).toBe(markdown);
 		});
 
 		it('uses default timestamped filename when not provided', () => {
