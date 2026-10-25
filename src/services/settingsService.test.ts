@@ -56,6 +56,7 @@ describe('settingsService', () => {
 		expect(settings.savedViews).toEqual([]);
 	});
 
+
 	it('returns default non-sensitive webhook settings', () => {
 		const settings = settingsService.getSettings();
 		expect(settings.webhooks).toEqual(DEFAULT_SETTINGS.webhooks);
@@ -151,7 +152,38 @@ describe('settingsService', () => {
 
 		const settings = settingsService.getSettings();
 		expect(settings.notifyEnabled).toBe(false);
+		expect(settings.notificationPreferences).toEqual({
+			taskCompleted: false,
+			taskBlocked: false,
+			taskDue: false,
+			missedReminder: false,
+			pomodoroCompleted: false,
+		});
 		expect(settings.webhooks).toEqual(DEFAULT_SETTINGS.webhooks);
+	});
+
+	it('normalizes partial notification preferences using the legacy fallback', () => {
+		dbStorage.setItem('jianyue.settings', JSON.stringify({
+			notifyEnabled: false,
+			notificationPreferences: { taskDue: true, taskCompleted: 'yes', unknown: true },
+		}));
+
+		expect(settingsService.getSettings().notificationPreferences).toEqual({
+			taskCompleted: false,
+			taskBlocked: false,
+			taskDue: true,
+			missedReminder: false,
+			pomodoroCompleted: false,
+		});
+	});
+
+	it('does not expose mutable notification preferences through returned settings', () => {
+		const settings = settingsService.getSettings();
+		settings.notificationPreferences.taskDue = false;
+		dbStorage.removeItem('jianyue.settings');
+
+		expect(settingsService.getSettings().notificationPreferences.taskDue).toBe(true);
+		expect(DEFAULT_SETTINGS.notificationPreferences.taskDue).toBe(true);
 	});
 
 	it('never persists webhook credentials in regular settings', () => {

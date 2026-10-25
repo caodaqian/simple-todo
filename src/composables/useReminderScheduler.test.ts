@@ -43,7 +43,7 @@ describe('useReminderScheduler webhook integration', () => {
 		app.mount(document.createElement('div'));
 		try {
 			expect(notifyService.notify).toHaveBeenCalledOnce();
-			expect(notifyService.notify).toHaveBeenCalledWith('简悦清单提醒', task.title);
+			expect(notifyService.notify).toHaveBeenCalledWith('missedReminder', '简悦清单提醒', task.title);
 			expect(task.remindedAt).toBe(2000);
 			controller!.deactivate();
 			delete task.remindedAt;
@@ -114,7 +114,7 @@ describe('useReminderScheduler webhook integration', () => {
 		await Promise.resolve();
 
 		expect(notifyService.notify).toHaveBeenCalledOnce();
-		expect(notifyService.notify).toHaveBeenCalledWith('简悦清单', '你有 6 条漏掉的提醒');
+		expect(notifyService.notify).toHaveBeenCalledWith('missedReminder', '简悦清单', '你有 6 条漏掉的提醒');
 		expect(webhookDispatchService.enqueue).toHaveBeenCalledTimes(6);
 		expect(webhookDispatchService.enqueue).toHaveBeenCalledWith(expect.any(Object), ['feishu', 'dingtalk']);
 		expect(taskService.update).toHaveBeenCalledTimes(6);
@@ -132,8 +132,36 @@ describe('useReminderScheduler webhook integration', () => {
 		expect(() => catchUpReminders()).not.toThrow();
 		await Promise.resolve();
 
-		expect(notifyService.notify).toHaveBeenCalledWith('简悦清单提醒', task.title);
+		expect(notifyService.notify).toHaveBeenCalledWith('missedReminder', '简悦清单提醒', task.title);
 		expect(taskService.update).toHaveBeenCalledWith(task.id, { remindedAt: 2_000 });
+	});
+
+	it.each([false, true])('keeps realtime and catch-up preferences independent (realtime enabled: %s)', (realtimeEnabled) => {
+		vi.mocked(notifyService.notify).mockRestore();
+		const showNotification = vi.fn();
+		Object.defineProperty(window, 'utools', { configurable: true, value: { showNotification } });
+		const task = makeTask(1);
+		vi.spyOn(taskService, 'getAll').mockReturnValue([task]);
+		settingsService.saveSettings({
+			...webhookSettings(true, false),
+			notificationPreferences: {
+				...DEFAULT_SETTINGS.notificationPreferences,
+				taskDue: realtimeEnabled,
+				missedReminder: !realtimeEnabled,
+			},
+		});
+
+		vi.mocked(taskService.update).mockImplementation((_, changes) => Object.assign(task, changes));
+		const app = createApp({ setup() { useReminderScheduler(); return () => null; } });
+		try {
+			app.mount(document.createElement('div'));
+			expect(showNotification).toHaveBeenCalledTimes(realtimeEnabled ? 0 : 1);
+			expect(webhookDispatchService.enqueue).toHaveBeenCalledTimes(1);
+			expect(taskService.update).toHaveBeenCalledTimes(1);
+		} finally {
+			app.unmount();
+			delete window.utools;
+		}
 	});
 
 	it('enqueues the due daily digest once for enabled subscribed targets', async () => {

@@ -89,7 +89,7 @@ const startRealtimePolling = (): (() => void) => {
 		if (due.length > 0) {
 			enqueueDueWebhookEvents(due);
 			for (const task of due) {
-				notifyService.notify('简悦清单提醒', task.title);
+				notifyService.notify('taskDue', '简悦清单提醒', task.title);
 			}
 			markReminded(due);
 		}
@@ -111,10 +111,10 @@ export const catchUpReminders = (): void => {
 	if (missed.length > 0) {
 		enqueueDueWebhookEvents(missed);
 		if (missed.length > CATCHUP_BATCH_THRESHOLD) {
-			notifyService.notify('简悦清单', `你有 ${missed.length} 条漏掉的提醒`);
+			notifyService.notify('missedReminder', '简悦清单', `你有 ${missed.length} 条漏掉的提醒`);
 		} else {
 			for (const task of missed) {
-				notifyService.notify('简悦清单提醒', task.title);
+				notifyService.notify('missedReminder', '简悦清单提醒', task.title);
 			}
 		}
 		markReminded(missed);

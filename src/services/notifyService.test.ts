@@ -45,21 +45,46 @@ describe('notifyService.notify', () => {
 	});
 
 	it('uses official uTools notification signature with click feature code', () => {
-		notifyService.notify('任务已完成', '写测试');
+		notifyService.notify('taskCompleted', '任务已完成', '写测试');
 		expect(showNotification).toHaveBeenCalledTimes(1);
 		expect(showNotification).toHaveBeenCalledWith('任务已完成：写测试', 'todo');
+	});
+
+	it('gates each local notification by its own preference', () => {
+		settingsService.saveSettings({
+			...DEFAULT_SETTINGS,
+			notificationPreferences: {
+				taskCompleted: true,
+				taskBlocked: true,
+				taskDue: false,
+				missedReminder: true,
+				pomodoroCompleted: true,
+			},
+		});
+
+		notifyService.notify('taskDue', '任务提醒', '按时提交');
+		notifyService.notify('pomodoroCompleted', '番茄钟结束', '写测试');
+
+		expect(showNotification).toHaveBeenCalledOnce();
+		expect(showNotification).toHaveBeenCalledWith('番茄钟结束：写测试', 'todo');
 	});
 
 	it('does not throw when showNotification fails', () => {
 		showNotification.mockImplementation(() => {
 			throw new Error('notification failed');
 		});
-		expect(() => notifyService.notify('任务已完成', '写测试')).not.toThrow();
+		expect(() => notifyService.notify('taskCompleted', '任务已完成', '写测试')).not.toThrow();
 	});
 
-	it('respects notifyEnabled = false', () => {
-		settingsService.saveSettings({ ...DEFAULT_SETTINGS, notifyEnabled: false });
-		notifyService.notify('任务已完成', '写测试');
+	it('respects the disabled legacy notification setting during migration', () => {
+		dbStorage.setItem('jianyue.settings', JSON.stringify({ notifyEnabled: false }));
+		notifyService.notify('taskCompleted', '任务已完成', '写测试');
 		expect(showNotification).not.toHaveBeenCalled();
+	});
+
+	it('allows an explicit category preference to override the legacy switch', () => {
+		settingsService.saveSettings({ ...DEFAULT_SETTINGS, notifyEnabled: false });
+		notifyService.notify('taskCompleted', '任务已完成', '写测试');
+		expect(showNotification).toHaveBeenCalledWith('任务已完成：写测试', 'todo');
 	});
 });

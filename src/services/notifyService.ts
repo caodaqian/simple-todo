@@ -1,4 +1,5 @@
 import { settingsService } from './settingsService';
+import type { NotificationCategory } from '../types/settings';
 
 interface UtoolsNotification {
 	showNotification(body: string, clickFeatureCode?: string): void;
@@ -17,9 +18,9 @@ const getUtoolsNotification = (): UtoolsLike['showNotification'] | null => {
 	}
 };
 
-export const notify = (title: string, body: string): void => {
+export const notify = (category: NotificationCategory, title: string, body: string): void => {
 	const settings = settingsService.getSettings();
-	if (!settings.notifyEnabled) {
+	if (!settings.notificationPreferences[category]) {
 		return;
 	}
 

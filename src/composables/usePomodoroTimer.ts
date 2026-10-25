@@ -9,7 +9,7 @@ export const notifyExpiredPomodoro = (now = Date.now()): boolean => {
 	const expired = pomodoroService.markExpired(now);
 	if (!expired) return false;
 	const title = expired.subtaskTitle ? `${expired.taskTitle} / ${expired.subtaskTitle}` : expired.taskTitle;
-	notifyService.notify('番茄钟结束', title);
+	notifyService.notify('pomodoroCompleted', '番茄钟结束', title);
 	return true;
 };
 

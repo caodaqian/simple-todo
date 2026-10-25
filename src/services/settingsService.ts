@@ -6,6 +6,8 @@ import type {
 	FontScale,
 	MainWindowHeightPreset,
 	NormalizedAppSettings,
+	NotificationCategory,
+	NotificationPreferences,
 	SavedFilterView,
 	StickyWindowHeightPreset,
 	StickyWindowPositionPreset,
@@ -79,6 +81,27 @@ const WEBHOOK_EVENT_TYPES: readonly WebhookEventType[] = [
 	'digest.daily',
 ];
 
+const NOTIFICATION_CATEGORIES: readonly NotificationCategory[] = [
+	'taskCompleted',
+	'taskBlocked',
+	'taskDue',
+	'missedReminder',
+	'pomodoroCompleted',
+];
+
+const parseNotificationPreferences = (
+	value: unknown,
+	fallback: boolean,
+): NotificationPreferences => {
+	const preferences = isObjectRecord(value) ? value : {};
+	return Object.fromEntries(
+		NOTIFICATION_CATEGORIES.map((category) => [
+			category,
+			typeof preferences[category] === 'boolean' ? preferences[category] : fallback,
+		]),
+	) as NotificationPreferences;
+};
+
 const isWebhookEventType = (value: unknown): value is WebhookEventType => {
 	return WEBHOOK_EVENT_TYPES.includes(value as WebhookEventType);
 };
@@ -97,12 +120,14 @@ const cloneWebhookSettings = (settings: WebhookSettings): WebhookSettings => ({
 
 const createDefaultSettings = (): NormalizedAppSettings => ({
 	...DEFAULT_SETTINGS,
+	notificationPreferences: { ...DEFAULT_SETTINGS.notificationPreferences },
 	savedViews: [],
 	webhooks: cloneWebhookSettings(DEFAULT_WEBHOOK_SETTINGS),
 });
 
 const cloneSettings = (settings: NormalizedAppSettings): NormalizedAppSettings => ({
 	...settings,
+	notificationPreferences: { ...settings.notificationPreferences },
 	savedViews: settings.savedViews.map((view) => ({
 		...view,
 		filter: {
@@ -327,6 +352,7 @@ const normalizeSettings = (parsed: unknown): NormalizedAppSettings => {
 				? parsed.defaultView
 				: DEFAULT_SETTINGS.defaultView,
 			notifyEnabled,
+			notificationPreferences: parseNotificationPreferences(parsed.notificationPreferences, notifyEnabled),
 			pomodoroMinutes: normalizePomodoroMinutes(parsed.pomodoroMinutes),
 			savedViews: parseSavedViews(parsed.savedViews),
 			webhooks: parseWebhookSettings(parsed.webhooks),

@@ -62,6 +62,18 @@ describe('notifyExpiredPomodoro', () => {
 		expect(showNotification).toHaveBeenCalledTimes(1);
 	});
 
+	it('still expires the session when pomodoro notifications are disabled', () => {
+		settingsService.saveSettings({
+			...DEFAULT_SETTINGS,
+			notificationPreferences: { ...DEFAULT_SETTINGS.notificationPreferences, pomodoroCompleted: false },
+		});
+		const session = pomodoroService.startForTask(makeTask(), 40, 1_000);
+
+		expect(notifyExpiredPomodoro(session.endsAt)).toBe(true);
+		expect(notifyExpiredPomodoro(session.endsAt + 1_000)).toBe(false);
+		expect(showNotification).not.toHaveBeenCalled();
+	});
+
 	it('includes subtask title in expired pomodoro notification', () => {
 		const task = makeTask();
 		task.subtasks = [{ id: 'sub-1', title: '写测试', completed: false, createdAt: 1, updatedAt: 1 }];

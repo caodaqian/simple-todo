@@ -106,6 +106,41 @@ describe('taskWorkflowService', () => {
 		expect(showNotification).toHaveBeenCalledWith('任务已完成：提交版本', 'todo');
 	});
 
+	it('disables completion notices without disabling completed webhooks', () => {
+		settingsService.saveSettings({
+			...DEFAULT_SETTINGS,
+			notificationPreferences: { ...DEFAULT_SETTINGS.notificationPreferences, taskCompleted: false },
+			webhooks: {
+				...DEFAULT_SETTINGS.webhooks,
+				feishu: { enabled: true, events: ['task.completed'] },
+			},
+		});
+		taskService.replaceAll([makeTask({ id: 't1' })]);
+
+		expect(taskWorkflowService.changeStatus('t1', 'done')?.status).toBe('done');
+		expect(showNotification).not.toHaveBeenCalled();
+		expect(webhookDispatchService.enqueue).toHaveBeenCalledWith(expect.objectContaining({ type: 'task.completed' }), ['feishu']);
+	});
+
+	it('disables blocked completion notices without disabling task completion notices', () => {
+		settingsService.saveSettings({
+			...DEFAULT_SETTINGS,
+			notificationPreferences: { ...DEFAULT_SETTINGS.notificationPreferences, taskBlocked: false },
+		});
+		taskService.replaceAll([
+			makeTask({ id: 'parent' }),
+			makeTask({ id: 'child', parentTaskId: 'parent' }),
+			makeTask({ id: 'independent', title: '独立任务' }),
+		]);
+
+		taskWorkflowService.bulkUpdateStatus(['parent', 'independent'], 'done');
+
+		expect(taskService.getById('parent')?.status).toBe('todo');
+		expect(taskService.getById('independent')?.status).toBe('done');
+		expect(showNotification).toHaveBeenCalledOnce();
+		expect(showNotification).toHaveBeenCalledWith('任务已完成：已完成 1 项任务', 'todo');
+	});
+
 	it('does not notify when an already done task remains done', () => {
 		taskService.replaceAll([makeTask({ id: 't1', title: '提交版本', status: 'done' })]);
 

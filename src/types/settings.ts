@@ -48,6 +48,10 @@ export interface SavedFilterView {
 	showCompleted?: boolean;
 }
 
+export type NotificationCategory = 'taskCompleted' | 'taskBlocked' | 'taskDue' | 'missedReminder' | 'pomodoroCompleted';
+
+export type NotificationPreferences = Record<NotificationCategory, boolean>;
+
 export interface AppSettings {
 	appearanceMode: AppearanceMode;
 	accentColor: AccentColor;
@@ -59,7 +63,9 @@ export interface AppSettings {
 	stickyWindowPositionPreset: StickyWindowPositionPreset;
 	showCompleted: boolean;
 	defaultView: TodoView;
+	/** @deprecated Retained for migration from the legacy global notification switch. */
 	notifyEnabled: boolean;
+	notificationPreferences: NotificationPreferences;
 	pomodoroMinutes: number;
 	savedViews: SavedFilterView[];
 	webhooks?: WebhookSettings;
@@ -97,6 +103,13 @@ export const DEFAULT_SETTINGS: NormalizedAppSettings = {
 	showCompleted: false,
 	defaultView: 'list',
 	notifyEnabled: true,
+	notificationPreferences: {
+		taskCompleted: true,
+		taskBlocked: true,
+		taskDue: true,
+		missedReminder: true,
+		pomodoroCompleted: true,
+	},
 	pomodoroMinutes: 40,
 	savedViews: [],
 	webhooks: DEFAULT_WEBHOOK_SETTINGS,

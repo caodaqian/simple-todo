@@ -59,7 +59,7 @@ const changeStatus = (taskId: string, status: TaskStatus): Task | null => {
 	}
 	const updated = taskService.changeStatus(taskId, status);
 	if (updated && shouldNotifyDone(previous?.status, status)) {
-		notifyService.notify('任务已完成', updated.title);
+		notifyService.notify('taskCompleted', '任务已完成', updated.title);
 		enqueueCompletedWebhookEvents([updated]);
 	}
 	return updated;
@@ -79,14 +79,14 @@ const bulkUpdateStatus = (taskIds: string[], status: TaskStatus): number => {
 
 	const updated = taskService.bulkUpdate(updatableTaskIds, { status });
 	if (completedCount > 0) {
-		notifyService.notify('任务已完成', `已完成 ${completedCount} 项任务`);
+		notifyService.notify('taskCompleted', '任务已完成', `已完成 ${completedCount} 项任务`);
 		enqueueCompletedWebhookEvents(updatableTaskIds
 			.filter((taskId) => previousTasks.some((task) => task.id === taskId && task.status !== 'done'))
 			.map((taskId) => taskService.getById(taskId))
 			.filter((task): task is Task => task !== null));
 	}
 	if (blockedParentIds.length > 0) {
-		notifyService.notify('任务未完成', `另有 ${blockedParentIds.length} 项父任务仍有未完成子任务`);
+		notifyService.notify('taskBlocked', '任务未完成', `另有 ${blockedParentIds.length} 项父任务仍有未完成子任务`);
 	}
 	return updated;
 };

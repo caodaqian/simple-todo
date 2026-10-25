@@ -110,6 +110,7 @@ const baseSettings = (): AppSettings => ({
 	showCompleted: false,
 	defaultView: 'list',
 	notifyEnabled: true,
+	notificationPreferences: { ...DEFAULT_SETTINGS.notificationPreferences },
 	pomodoroMinutes: 40,
 	savedViews: [],
 });

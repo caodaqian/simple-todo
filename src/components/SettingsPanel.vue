@@ -8,6 +8,7 @@ import type {
     AppearanceMode,
     FontScale,
     MainWindowHeightPreset,
+    NotificationCategory,
     StickyWindowHeightPreset,
     StickyWindowPositionPreset,
     StickyWindowWidthPreset,
@@ -58,6 +59,14 @@ const webhookEvents: Array<{ value: WebhookEventType; label: string }> = [
   { value: 'task.due', label: '任务到期' },
   { value: 'task.completed', label: '任务完成' },
   { value: 'digest.daily', label: '每日摘要' },
+];
+
+const notificationOptions: Array<{ value: NotificationCategory; label: string }> = [
+  { value: 'taskCompleted', label: '任务完成' },
+  { value: 'taskBlocked', label: '父任务完成受阻' },
+  { value: 'taskDue', label: '任务到期提醒' },
+  { value: 'missedReminder', label: '漏提醒补报' },
+  { value: 'pomodoroCompleted', label: '番茄钟结束' },
 ];
 
 const credentialDrafts = ref<Record<WebhookPlatform, { url: string; secret: string }>>({
@@ -171,8 +180,13 @@ const handleShowCompletedChange = (event: Event): void => {
   emit('change', next);
 };
 
-const handleNotificationsChange = (event: Event): void => {
-  const next = settingsService.updateSettings({ notifyEnabled: (event.target as HTMLInputElement).checked });
+const handleNotificationsChange = (category: NotificationCategory, event: Event): void => {
+  const next = settingsService.updateSettings({
+    notificationPreferences: {
+      ...settingsService.getSettings().notificationPreferences,
+      [category]: (event.target as HTMLInputElement).checked,
+    },
+  });
   emit('change', next);
 };
 
@@ -447,9 +461,12 @@ type="button"
           </select>
         </label>
 
-        <label class="field switch-field">
-          <input type="checkbox" :checked="settings.notifyEnabled" @change="handleNotificationsChange" />
-          <span>任务操作提示通知</span>
+        <span class="field-label">系统通知</span>
+        <label v-for="option in notificationOptions" :key="option.value" class="field switch-field">
+          <input type="checkbox" :data-notification-category="option.value"
+            :checked="settings.notificationPreferences[option.value]"
+            @change="handleNotificationsChange(option.value, $event)" />
+          <span>{{ option.label }}</span>
         </label>
         <span class="field-hint">提醒会在插件窗口打开时实时检查；关闭窗口期间错过的提醒会在下次进入时补报。</span>
 
