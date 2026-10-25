@@ -9,7 +9,7 @@ import type {
 	TaskStatus,
 	UpdateTaskInput,
 } from '../types/task';
-import { isLocalDayStart, normalizeAllDayDateRange, normalizeDateRange } from '../types/task';
+import { getTaskDeadline, isLocalDayStart, normalizeAllDayDateRange, normalizeDateRange } from '../types/task';
 import {
 	createDocumentStore,
 	type DocumentRecord,
@@ -423,12 +423,6 @@ const toSavePayload = (input: SaveTaskInput, now: number, existing?: Task): Task
 	const inputHasDueDate = hasOwn(input, 'dueDate');
 	const inputHasDueStart = hasOwn(input, 'dueStart');
 	const inputHasDueEnd = hasOwn(input, 'dueEnd');
-	const reminderOrDueChanged = inputHasReminderOffset || inputHasDueDate || inputHasDueStart || inputHasDueEnd;
-	const remindedAt = inputHasRemindedAt
-		? input.remindedAt
-		: reminderOrDueChanged
-			? undefined
-			: existing?.remindedAt;
 
 	const payload: TaskDraft = {
 		id: input.id ?? existing?.id ?? generateTaskId(),
@@ -453,6 +447,12 @@ const toSavePayload = (input: SaveTaskInput, now: number, existing?: Task): Task
 	if (allDay === true && (existing === undefined || inputHasDueBoundary || switchedToAllDay)) {
 		normalizedSaveRange = normalizeAllDayDateRange(normalizedSaveRange.dueStart, normalizedSaveRange.dueEnd);
 	}
+	const nextOffset = inputHasReminderOffset ? input.reminderOffset : existing?.reminderOffset;
+	const reminderOrDueChanged = existing !== undefined && (
+		getTaskDeadline(existing) !== (normalizedSaveRange.dueEnd ?? normalizedSaveRange.dueStart)
+		|| (existing.reminderOffset ?? 0) !== (nextOffset ?? 0)
+	);
+	const remindedAt = inputHasRemindedAt ? input.remindedAt : reminderOrDueChanged ? undefined : existing?.remindedAt;
 	if (normalizedSaveRange.dueStart !== undefined) payload.dueStart = normalizedSaveRange.dueStart;
 	if (normalizedSaveRange.dueEnd !== undefined) payload.dueEnd = normalizedSaveRange.dueEnd;
 	if (allDay !== undefined) payload.allDay = allDay;
@@ -696,8 +696,9 @@ class TaskService {
 					: { parentTaskId: current.parentTaskId }),
 			...(updatesHasStart || updatesHasEnd || updatesHasDate
 				? {
-					...(normalizedUpdateRange.dueStart !== undefined ? { dueStart: normalizedUpdateRange.dueStart } : {}),
-					...(normalizedUpdateRange.dueEnd !== undefined ? { dueEnd: normalizedUpdateRange.dueEnd } : {}),
+					dueDate: undefined,
+					dueStart: normalizedUpdateRange.dueStart,
+					dueEnd: normalizedUpdateRange.dueEnd,
 				}
 				: {}),
 			...(hasOwn(updates, 'allDay')

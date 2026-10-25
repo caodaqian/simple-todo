@@ -9,7 +9,7 @@ import SortToolbar from '../../components/SortToolbar.vue';
 import TaskEditor from '../../components/TaskEditor.vue';
 import TaskReviewPanel from '../../components/TaskReviewPanel.vue';
 import TemplateLibraryPanel from '../../components/TemplateLibraryPanel.vue';
-import { catchUpReminders, drainWebhookReminders, useReminderScheduler } from '../../composables/useReminderScheduler';
+import { drainWebhookReminders, useReminderScheduler } from '../../composables/useReminderScheduler';
 import { useUtoolsTaskSearch } from '../../composables/useUtoolsTaskSearch';
 import {
     getTaskDateRuleSummary,
@@ -53,16 +53,24 @@ import ListView from '../ListView/index.vue';
   const savedViewDialogVisible = ref(false);
   const tasks = ref<Task[]>([]);
 
-  // 视图状态：从持久化 uiState 恢复"上次视图"，重启后保持 currentView/分区/筛选/排序。
+  // 冷启动时重置侧栏筛选，避免恢复上次的标签/关键词；保留用户的主视图与排序。
   const persistedUiState = uiStateService.getUiState();
   const currentView = ref<TodoView>(persistedUiState.currentView);
-
-  const activeSection = ref<SideSection>(persistedUiState.activeSection);
-
-  // 视图筛选条件——所有视图共享同一份；切换视图保留筛选；保存视图按需快照
-  const activeFilter = ref<TaskSearchFilter>(persistedUiState.activeFilter);
-  // 视图排序——所有主视图共享此配置，视图内部保留各自语义分组
+  const activeViewRef = ref<{ prepareToLeave?: () => boolean } | null>(null);
+  const setCurrentView = (view: TodoView): boolean => {
+    if (activeViewRef.value?.prepareToLeave?.() === false) return false;
+    currentView.value = view;
+    return true;
+  };
+  const activeSection = ref<SideSection>('today');
+  const activeFilter = ref<TaskSearchFilter>(toggleSidebarFilter({}, 'today', getTaskDateRules()));
   const activeSort = ref<TaskSortConfig>(persistedUiState.activeSort);
+  uiStateService.saveUiState({
+    currentView: currentView.value,
+    activeSection: activeSection.value,
+    activeFilter: { ...activeFilter.value },
+    activeSort: activeSort.value.map((rule) => ({ ...rule })),
+  });
 
   const filterToolbarRef = ref<{ focusKeywordSearch: () => void } | null>(null);
 
@@ -184,7 +192,7 @@ import ListView from '../ListView/index.vue';
   };
 
   const applySavedView = (view: SavedFilterView): void => {
-    currentView.value = view.view;
+    if (!setCurrentView(view.view)) return;
     activeSection.value = view.section as SideSection;
     activeFilter.value = { ...view.filter };
     if (view.sort) {
@@ -208,6 +216,7 @@ import ListView from '../ListView/index.vue';
   };
 
   const openCurrentStickyNote = (): void => {
+    if (activeViewRef.value?.prepareToLeave?.() === false) return;
     const result = openStickyNoteWindow(stickyNoteService.buildSourceFromCurrent({
       title: sectionLabel.value,
       view: currentView.value,
@@ -219,6 +228,7 @@ import ListView from '../ListView/index.vue';
   };
 
   const openSavedStickyNote = (view: SavedFilterView): void => {
+    if (activeViewRef.value?.prepareToLeave?.() === false) return;
     const result = openStickyNoteWindow(stickyNoteService.buildSourceFromSaved(view));
     if (!result.ok) handleStickyOpenFailure(result.reason);
   };
@@ -369,7 +379,7 @@ import ListView from '../ListView/index.vue';
   // 从持久化 uiState 重新水合四个视图 ref（云同步恢复后同步另一端变更）。
   const reloadUiState = (): void => {
     const restored = uiStateService.getUiState();
-    currentView.value = restored.currentView;
+    if (!setCurrentView(restored.currentView)) return;
     activeSection.value = restored.activeSection;
     activeFilter.value = { ...restored.activeFilter };
     activeSort.value = restored.activeSort.map((rule) => ({ ...rule }));
@@ -383,7 +393,7 @@ import ListView from '../ListView/index.vue';
     // 仅当默认视图设置本身改变时才同步当前视图，
     // 避免点击【已完成】按钮或切换其它设置时把当前视图拉回默认 list。
     if (prevDefaultView !== next.defaultView) {
-      currentView.value = next.defaultView;
+      setCurrentView(next.defaultView);
     }
   };
 
@@ -401,15 +411,14 @@ import ListView from '../ListView/index.vue';
       });
     }
     // 启动提醒调度：窗口打开期间实时轮询 + 进入时补报漏掉的提醒。
-    useReminderScheduler();
+    const reminderScheduler = useReminderScheduler();
     if (utools && typeof (utools as unknown as { onPluginEnter?: unknown }).onPluginEnter === 'function') {
       (utools as unknown as { onPluginEnter: (cb: () => void) => void }).onPluginEnter(() => {
         loadTasks();
-        catchUpReminders();
+        reminderScheduler?.activate();
       });
-    } else {
-      catchUpReminders();
     }
+    utools?.onPluginOut?.(() => reminderScheduler?.deactivate());
   });
 
   onUnmounted(() => {
@@ -462,7 +471,7 @@ import ListView from '../ListView/index.vue';
         <button v-for="tab in viewTabs" :key="tab.key" class="view-tab"
           :class="{ active: currentView === tab.key }" :title="tab.label"
           :aria-current="currentView === tab.key ? 'page' : undefined"
-          @click="currentView = tab.key">
+          @click="setCurrentView(tab.key)">
           <AppIcon :name="tab.icon" :size="16" />
           <span class="view-tab__label">{{ tab.label }}</span>
         </button>

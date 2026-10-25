@@ -29,6 +29,8 @@ import type { SaveTaskInput, Task, TaskPriority, TaskSearchFilter, TaskSortConfi
   }>();
 
   const editorVisible = ref(false);
+  const editorRef = ref<InstanceType<typeof TaskEditor> | null>(null);
+  defineExpose({ prepareToLeave: () => editorRef.value?.prepareToLeave?.() ?? true });
   const editingTask = ref<Task | null>(null);
 
   // 批量操作状态：按 id 集合维护，避免排序/筛选联动问题
@@ -324,7 +326,7 @@ import type { SaveTaskInput, Task, TaskPriority, TaskSearchFilter, TaskSortConfi
       </template>
     </div>
 
-    <TaskEditor v-model="editorVisible" :task="editingTask" @saved="handleSaved" @open-task="handleOpenEdit" />
+    <TaskEditor ref="editorRef" v-model="editorVisible" :task="editingTask" @saved="handleSaved" @open-task="handleOpenEdit" />
     <TaskCompletionBlockedModal v-if="blockedInfo" :info="blockedInfo" @cancel="dismissBlockedModal"
       @view-children="handleViewBlockedChildren" />
   </section>

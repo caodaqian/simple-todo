@@ -29,6 +29,8 @@ import type { CreateTaskInput, Task, TaskSearchFilter, TaskSortConfig } from '..
   const currentMonth = ref(new Date(new Date().getFullYear(), new Date().getMonth(), 1));
   const selectedDateKey = ref<string>('');
   const editorVisible = ref(false);
+  const editorRef = ref<InstanceType<typeof TaskEditor> | null>(null);
+  defineExpose({ prepareToLeave: () => editorRef.value?.prepareToLeave?.() ?? true });
   const editingTask = ref<Task | null>(null);
 
   const weekDays = ['一', '二', '三', '四', '五', '六', '日'];
@@ -201,7 +203,7 @@ import type { CreateTaskInput, Task, TaskSearchFilter, TaskSortConfig } from '..
       </aside>
     </div>
 
-    <TaskEditor v-model="editorVisible" :task="editingTask" :initial-due-date="selectedDateKey" @saved="handleSaved" />
+    <TaskEditor ref="editorRef" v-model="editorVisible" :task="editingTask" :initial-due-date="selectedDateKey" @saved="handleSaved" />
     <TaskCompletionBlockedModal v-if="blockedInfo" :info="blockedInfo" @cancel="dismissBlockedModal"
       @view-children="handleViewBlockedChildren" />
   </section>

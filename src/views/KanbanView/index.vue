@@ -24,6 +24,8 @@ import type { SaveTaskInput, Task, TaskSearchFilter, TaskSortConfig, TaskStatus 
   }>();
 
   const editorVisible = ref(false);
+  const editorRef = ref<InstanceType<typeof TaskEditor> | null>(null);
+  defineExpose({ prepareToLeave: () => editorRef.value?.prepareToLeave?.() ?? true });
   const editingTask = ref<Task | null>(null);
   const draggingTaskId = ref<string>('');
   const dragOverStatus = ref<TaskStatus | null>(null);
@@ -175,7 +177,7 @@ import type { SaveTaskInput, Task, TaskSearchFilter, TaskSortConfig, TaskStatus 
       </div>
     </div>
 
-    <TaskEditor v-model="editorVisible" :task="editingTask" @saved="handleSaved" />
+    <TaskEditor ref="editorRef" v-model="editorVisible" :task="editingTask" @saved="handleSaved" />
     <TaskCompletionBlockedModal v-if="blockedInfo" :info="blockedInfo" @cancel="dismissBlockedModal"
       @view-children="handleViewBlockedChildren" />
   </section>

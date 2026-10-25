@@ -125,9 +125,22 @@ export const catchUpReminders = (): void => {
 /**
  * 组合式入口：在组件 onMounted 调用。启动实时轮询，onUnmounted 自动清理。
  */
-export const useReminderScheduler = (): void => {
-	const stop = startRealtimePolling();
+export const useReminderScheduler = (): { activate: () => void; deactivate: () => void } => {
+	let stop: (() => void) | undefined;
+	let disposed = false;
+	const deactivate = (): void => { stop?.(); stop = undefined; };
+	const activate = (): void => {
+		if (disposed || stop) return;
+		catchUpReminders();
+		stop = startRealtimePolling();
+	};
+	const onVisibility = (): void => { if (document.hidden) deactivate(); else activate(); };
+	document.addEventListener('visibilitychange', onVisibility);
+	activate();
 	onUnmounted(() => {
-		stop();
+		disposed = true;
+		deactivate();
+		document.removeEventListener('visibilitychange', onVisibility);
 	});
+	return { activate, deactivate };
 };

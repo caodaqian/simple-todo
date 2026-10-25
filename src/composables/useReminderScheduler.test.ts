@@ -1,11 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createApp } from 'vue';
 import { notifyService } from '../services/notifyService';
 import { settingsService } from '../services/settingsService';
 import { taskService } from '../services/taskService';
 import { webhookDispatchService } from '../services/webhookDispatchService';
 import { DEFAULT_SETTINGS } from '../types/settings';
 import type { Task } from '../types/task';
-import { catchUpReminders } from './useReminderScheduler';
+import { catchUpReminders, useReminderScheduler } from './useReminderScheduler';
 
 const makeTask = (index: number): Task => ({
 	id: `task-${index}`,
@@ -32,6 +33,26 @@ const webhookSettings = (feishuEnabled: boolean, dingtalkEnabled: boolean) => ({
 });
 
 describe('useReminderScheduler webhook integration', () => {
+	it('catches up before polling and stops consumption while inactive', () => {
+		const task = makeTask(1);
+		vi.spyOn(taskService, 'getAll').mockImplementation(() => [{ ...task }]);
+		vi.mocked(taskService.update).mockImplementation((_, updates) => Object.assign(task, updates));
+		settingsService.saveSettings(webhookSettings(false, false));
+		let controller: ReturnType<typeof useReminderScheduler> | undefined;
+		const app = createApp({ setup() { controller = useReminderScheduler(); return () => null; } });
+		app.mount(document.createElement('div'));
+		try {
+			expect(notifyService.notify).toHaveBeenCalledOnce();
+			expect(notifyService.notify).toHaveBeenCalledWith('简悦清单提醒', task.title);
+			expect(task.remindedAt).toBe(2000);
+			controller!.deactivate();
+			delete task.remindedAt;
+			controller!.activate();
+			controller!.activate();
+			expect(notifyService.notify).toHaveBeenCalledTimes(2);
+		} finally { app.unmount(); }
+	});
+
 	beforeEach(() => {
 		vi.restoreAllMocks();
 		vi.spyOn(Date, 'now').mockReturnValue(2_000);

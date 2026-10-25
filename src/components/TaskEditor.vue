@@ -586,6 +586,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
   };
 
   const updateDueInput = (boundary: 'start' | 'end', value: string): void => {
+    if (boundary === 'end' && !value) { clearDue(); return; }
     if (boundary === 'start') startInputValue.value = value;
     else endInputValue.value = value;
     normalizeDueRange();
@@ -854,8 +855,29 @@ import TaskQuickActions from './TaskQuickActions.vue';
 
   watch(
     () => [props.modelValue, props.task, props.initialDueDate, props.initialTemplateId] as const,
-    ([visible]) => {
+    ([visible, task], previous) => {
       if (visible) {
+        if (previous?.[0] && task && task.id === currentTask.value?.id) {
+          if (JSON.stringify(task) !== JSON.stringify(currentTask.value)) {
+            const baseline = JSON.parse(lastFlushedSnapshot) as TaskEditorForm;
+            const draft = { ...form.value };
+            const changes: Partial<TaskEditorForm> = {};
+            for (const key of Object.keys(draft) as Array<keyof TaskEditorForm>) {
+              if (JSON.stringify(draft[key]) !== JSON.stringify(baseline[key])) Object.assign(changes, { [key]: draft[key] });
+            }
+            const wasEditingDescription = descEditing.value;
+            const pendingTag = tagDraft.value;
+            const pendingGroup = groupDraft.value;
+            resetForm(task);
+            Object.assign(form.value, changes);
+            descEditing.value = wasEditingDescription;
+            tagDraft.value = pendingTag;
+            groupDraft.value = pendingGroup;
+          }
+          currentTask.value = task;
+          subtasks.value = taskService.getChildTasks(task.id);
+          return;
+        }
         resetForm();
       }
     },
@@ -887,6 +909,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
   }
 
   const closeEditor = (): void => {
+    if (!prepareToLeave()) return;
     closeTemplateMenu();
     emit('update:modelValue', false);
   };
@@ -943,7 +966,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
   const { blockedInfo, guardedChangeStatus, dismissBlockedModal } = useCompletionBlockedModal();
 
   const handleMainStatusCycle = (): void => {
-    flushSave();
+    if (!prepareToLeave()) return;
     const task = currentTask.value;
     if (!task) {
       form.value.status = getNextTaskStatus(form.value.status);
@@ -958,7 +981,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
   };
 
   const handleMainPriorityChange = (priority: TaskPriority): void => {
-    flushSave();
+    if (!prepareToLeave()) return;
     const task = currentTask.value;
     if (!task) {
       form.value.priority = priority;
@@ -976,7 +999,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
   };
 
   const handleMainArchive = (): void => {
-    flushSave();
+    if (!prepareToLeave()) return;
     const task = currentTask.value;
     if (!task) return;
     const updated = task.archivedAt === undefined
@@ -998,6 +1021,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
       errorMessage.value = '删除任务失败，请重试';
       return;
     }
+    currentTask.value = null;
     emit('saved', task);
     closeEditor();
   };
@@ -1070,6 +1094,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
   };
 
   const openTaskInEditor = (task: Task): void => {
+    if (!prepareToLeave()) return;
     const latest = taskService.getById(task.id) ?? task;
     resetForm(latest);
     emit('open-task', latest);
@@ -1081,13 +1106,15 @@ import TaskQuickActions from './TaskQuickActions.vue';
   };
 
   const hasUnchangedAllDaySchedule = (task: Task, formValue: TaskEditorForm): boolean => {
-    if (!task.allDay || !formValue.allDay || !formValue.hasDue) return false;
+    if ((task.allDay === true) !== formValue.allDay || !formValue.hasDue) return false;
     const deadline = getTaskDeadline(task);
     const start = getTaskStart(task);
     if (deadline === undefined || formValue.endDate !== formatDateInput(deadline)) return false;
+    if (!formValue.allDay && formValue.endTime !== formatTimeInput(deadline)) return false;
     const hasRange = start !== undefined && start !== deadline;
     return formValue.hasEndDate === hasRange
-      && (!hasRange || formValue.startDate === formatDateInput(start));
+      && (!hasRange || (formValue.startDate === formatDateInput(start)
+        && (formValue.allDay || formValue.startTime === formatTimeInput(start))));
   };
 
   // ─── 构建保存 payload ──────────────────────────────
@@ -1159,31 +1186,60 @@ import TaskQuickActions from './TaskQuickActions.vue';
       payload.id = task.id;
       payload.createdAt = task.createdAt;
       payload.updatedAt = task.updatedAt;
+      payload.dueDate = undefined;
+      payload.dueStart = dueStart;
+      payload.dueEnd = dueEnd;
+      payload.allDay = allDayFlag;
+      if (!f.hasDue) {
+        payload.reminderOffset = undefined;
+        payload.remindedAt = undefined;
+        payload.snoozedUntil = undefined;
+      }
     }
     return payload;
   }
 
   // ─── 自动保存：编辑模式 800ms 防抖 ────────────────────
-  const flushSave = (): void => {
-    if (isFlushing) return;
-    if (!currentTask.value) return; // 新建模式不自动保存
+  const flushSave = (): boolean => {
+    if (isFlushing) return false;
+    if (!currentTask.value || formSnapshot() === lastFlushedSnapshot) return true;
     const title = form.value.title.trim();
-    if (!title) return; // 空标题跳过，不创建
+    if (!title) {
+      errorMessage.value = '任务标题不能为空';
+      return false;
+    }
     isFlushing = true;
     try {
       const payload = buildSavePayload();
       const saved = taskService.saveTask(payload);
       currentTask.value = saved;
       lastFlushedSnapshot = formSnapshot();
+      errorMessage.value = '';
       emit('saved', saved);
+      return true;
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : '保存失败';
       errorMessage.value = `自动保存失败: ${errMsg}`;
-      console.error('Auto save failed:', err);
+      return false;
     } finally {
       isFlushing = false;
     }
   };
+
+  const prepareToLeave = (): boolean => {
+    if (autoSaveTimer) clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+    if (currentTask.value) {
+      if (groupDraft.value.trim()) form.value.group = groupDraft.value.trim();
+      const pendingTags = tagDraft.value.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean);
+      form.value.tags = [...new Set([...form.value.tags, ...pendingTags])];
+      tagDraft.value = '';
+      groupDraft.value = '';
+    }
+    return flushSave();
+  };
+
+  defineExpose({ prepareToLeave: () => !props.modelValue || prepareToLeave() });
 
   const scheduleAutoSave = (): void => {
     if (!isEditMode.value) return;
@@ -1202,6 +1258,7 @@ import TaskQuickActions from './TaskQuickActions.vue';
   );
 
   onBeforeUnmount(() => {
+    if (props.modelValue) prepareToLeave();
     window.removeEventListener('keydown', handleEditorKeydown);
     removeTemplateMenuListeners();
     closeLinkMenu();

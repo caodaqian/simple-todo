@@ -99,7 +99,7 @@ export interface TaskTemplate {
 
 type TaskEditableFields = Omit<
 	Task,
-	'id' | 'parentTaskId' | 'createdAt' | 'updatedAt' | 'completedAt' | 'subtasks' | 'dueDate' | 'dueStart' | 'dueEnd' | 'allDay' | 'remindedAt'
+	'id' | 'parentTaskId' | 'createdAt' | 'updatedAt' | 'completedAt' | 'subtasks' | 'dueDate' | 'dueStart' | 'dueEnd' | 'allDay' | 'remindedAt' | 'reminderOffset' | 'snoozedUntil' | 'repeat' | 'archivedAt'
 > & {
 	parentTaskId?: string | undefined;
 	dueDate?: number | undefined;

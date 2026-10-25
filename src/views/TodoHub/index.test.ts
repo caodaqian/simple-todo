@@ -1,15 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createApp, defineComponent, nextTick, type PropType } from 'vue';
+import { createApp, defineComponent, nextTick, type App, type PropType } from 'vue';
 import type { AppSettings, TodoView } from '../../types/settings';
+import { DEFAULT_SETTINGS } from '../../types/settings';
 import type { TaskSearchFilter, TaskSortConfig } from '../../types/task';
 
-const { settingsState, saveView, toggleViewStar, getUiState, catchUpReminders, drainWebhookReminders, useReminderScheduler } = vi.hoisted(() => {
+const { settingsState, saveView, toggleViewStar, getUiState, saveUiState, catchUpReminders, drainWebhookReminders, useReminderScheduler } = vi.hoisted(() => {
 	const settingsState: { value: AppSettings } = { value: {} as AppSettings };
 	return {
 		settingsState,
 		saveView: vi.fn(),
 		toggleViewStar: vi.fn(),
 		getUiState: vi.fn(),
+		saveUiState: vi.fn(),
 		catchUpReminders: vi.fn(),
 		drainWebhookReminders: vi.fn(),
 		useReminderScheduler: vi.fn(),
@@ -29,12 +31,12 @@ vi.mock('../../services/settingsService', () => ({
 vi.mock('../../services/uiStateService', () => ({
 	uiStateService: {
 		getUiState,
-		saveUiState: vi.fn(),
+		saveUiState,
 	},
 }));
 
 vi.mock('../../services/taskService', () => ({
-	taskService: { getAll: () => [] },
+	taskService: { getAll: vi.fn(() => []) },
 }));
 
 vi.mock('../../composables/useUtoolsTaskSearch', () => ({
@@ -54,7 +56,9 @@ vi.mock('../../services/smartTaskOrganizerService', () => ({ buildSmartOrganizat
 vi.mock('../../components/AppIcon.vue', () => ({ default: { template: '<span />' } }));
 vi.mock('../../components/PomodoroStatusPill.vue', () => ({ default: { template: '<div />' } }));
 vi.mock('../../components/SettingsPanel.vue', () => ({ default: { template: '<div />' } }));
-vi.mock('../../components/TaskEditor.vue', () => ({ default: { template: '<div />' } }));
+vi.mock('../../components/TaskEditor.vue', () => ({ default: {
+	props: ['task', 'modelValue'], template: '<div v-if="modelValue" data-testid="hub-task-editor">{{ task?.title }}</div>',
+} }));
 vi.mock('../../components/TaskReviewPanel.vue', () => ({ default: { template: '<div />' } }));
 vi.mock('../../components/TemplateLibraryPanel.vue', () => ({ default: { template: '<div />' } }));
 vi.mock('../CalendarView/index.vue', () => ({ default: { template: '<div />' } }));
@@ -92,6 +96,7 @@ vi.mock('../../components/SavedViewDialog.vue', () => ({
 }));
 
 import TodoHub from './index.vue';
+import { taskService } from '../../services/taskService';
 
 const baseSettings = (): AppSettings => ({
 	appearanceMode: 'system',
@@ -109,18 +114,48 @@ const baseSettings = (): AppSettings => ({
 	savedViews: [],
 });
 
+const mountedApps: App<Element>[] = [];
 const mountTodoHub = async (): Promise<HTMLElement> => {
 	const root = document.createElement('div');
 	document.body.append(root);
-	createApp(TodoHub).mount(root);
+	const app = createApp(TodoHub);
+	app.mount(root);
+	mountedApps.push(app);
 	await nextTick();
 	return root;
 };
 
 afterEach(() => {
+	while (mountedApps.length > 0) mountedApps.pop()?.unmount();
 	document.body.innerHTML = '';
 	delete window.utools;
 	vi.clearAllMocks();
+});
+
+describe('便签跳转到主界面编辑器', () => {
+	it('清除上次筛选并进入今天，同时保留视图与排序', async () => {
+		settingsState.value = baseSettings();
+		const activeSort: TaskSortConfig = [{ field: 'createdAt', order: 'desc' }];
+		getUiState.mockReturnValue({
+			currentView: 'kanban' as TodoView,
+			activeSection: 'tag:检阅清单',
+			activeFilter: { tags: ['检阅清单'], keyword: '遗留筛选' },
+			activeSort,
+		});
+
+		const root = await mountTodoHub();
+
+		expect(JSON.parse(root.querySelector('[data-testid="active-filter"]')?.textContent ?? '{}')).toEqual({
+			dateRule: { preset: 'today' },
+		});
+		expect(JSON.parse(root.querySelector('[data-testid="active-sort"]')?.textContent ?? '[]')).toEqual(activeSort);
+		expect(saveUiState).toHaveBeenCalledWith({
+			currentView: 'kanban',
+			activeSection: 'today',
+			activeFilter: { dateRule: { preset: 'today' } },
+			activeSort,
+		});
+	});
 });
 
 describe('TodoHub Webhook Outbox 生命周期', () => {
@@ -210,7 +245,7 @@ describe('TodoHub 保存视图', () => {
 
 		expect(saveView).toHaveBeenCalledWith('草稿视图', {
 			view: 'kanban',
-			section: 'group:工作',
+			section: 'today',
 			filter: { tags: ['草稿标签'] },
 			sort: [{ field: 'createdAt', order: 'desc' }],
 		});

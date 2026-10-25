@@ -125,6 +125,29 @@ const storageKeysWithBackup = STORAGE_KEYS as StorageKeysWithBackup;
 const dbStorage = new MockDbStorage();
 
 describe('taskService', () => {
+	it('preserves reminder acknowledgement for unchanged trigger values and unrelated updates', () => {
+		const task = taskService.create({ title: '提醒', status: 'todo', priority: 'medium', tags: [], group: '', description: '', dueEnd: 1000, reminderOffset: 0, remindedAt: 2000 });
+		expect(taskService.update(task.id, { description: '新描述' })?.remindedAt).toBe(2000);
+		expect(taskService.update(task.id, { dueEnd: 1000 })?.remindedAt).toBe(2000);
+		expect(taskService.update(task.id, { reminderOffset: undefined })?.remindedAt).toBe(2000);
+		expect(taskService.update(task.id, { dueEnd: 3000 })?.remindedAt).toBeUndefined();
+	});
+
+	it('explicitly clears all schedule boundaries through update', () => {
+		const task = taskService.create({ title: '清空日程', status: 'todo', priority: 'medium', tags: [], group: '', description: '', dueStart: 1000, dueEnd: 2000, allDay: false });
+		const updated = taskService.update(task.id, { dueDate: undefined, dueStart: undefined, dueEnd: undefined, allDay: undefined });
+		expect(updated?.dueStart).toBeUndefined();
+		expect(updated?.dueEnd).toBeUndefined();
+		expect(taskService.getById(task.id)?.dueEnd).toBeUndefined();
+	});
+
+	beforeEach(() => {
+		dbStorage.clear();
+		Reflect.set(taskService, 'memoryBackup', null);
+		Reflect.set(window, 'utools', { dbStorage });
+		vi.restoreAllMocks();
+	});
+
 	beforeEach(() => {
 		dbStorage.clear();
 		Reflect.set(taskService, 'memoryBackup', null);
