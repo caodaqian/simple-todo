@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { ref } from 'vue';
 import { settingsService } from '../services/settingsService';
+import { configureDailySticky } from '../services/dailyStickyScheduleService';
 import { taskService } from '../services/taskService';
 import type {
     AccentColor,
     AppSettings,
     AppearanceMode,
+    DailyStickySection,
+    DailyStickySettings,
     FontScale,
     MainWindowHeightPreset,
     NotificationCategory,
@@ -49,6 +52,46 @@ const viewOptions: Array<{ label: string; value: TodoView }> = [
   { label: '四象限', value: 'eisenhower' },
   { label: '日历', value: 'calendar' },
 ];
+
+const dailyStickySections: Array<{ label: string; value: DailyStickySection }> = [
+  { label: '今天', value: 'today' },
+  { label: '最近7天', value: 'week' },
+  { label: '已过期', value: 'overdue' },
+  { label: '收集箱', value: 'inbox' },
+  { label: '已完成', value: 'done' },
+  { label: '已归档', value: 'archived' },
+];
+
+const dailyStickyBusy = ref(false);
+const dailyStickyFeedback = ref('');
+
+const updateDailySticky = async (patch: Partial<DailyStickySettings>): Promise<void> => {
+  if (dailyStickyBusy.value) return;
+  dailyStickyBusy.value = true;
+  try {
+    const result = await configureDailySticky(patch);
+    emit('change', settingsService.getSettings());
+    dailyStickyFeedback.value = result.ok ? '' : {
+      unavailable: '当前环境不支持 uTools 定时任务，请在新版 uTools 中设置。',
+      rejected: '尚未创建定时任务；请在 uTools 的确认窗口中允许后重试。',
+      failed: '定时任务设置失败，请重试。',
+    }[result.reason];
+  } finally {
+    dailyStickyBusy.value = false;
+  }
+};
+
+const handleDailyStickyEnabledChange = (event: Event): void => {
+  void updateDailySticky({ enabled: (event.target as HTMLInputElement).checked });
+};
+
+const handleDailyStickyTimeChange = (event: Event): void => {
+  void updateDailySticky({ time: (event.target as HTMLInputElement).value });
+};
+
+const handleDailyStickySectionChange = (event: Event): void => {
+  void updateDailySticky({ section: (event.target as HTMLSelectElement).value as DailyStickySection });
+};
 
 const webhookPlatforms: Array<{ value: WebhookPlatform; label: string }> = [
   { value: 'feishu', label: '飞书机器人' },
@@ -439,6 +482,31 @@ type="button"
           </div>
           <span class="field-hint">“智能”会在鼠标所在屏幕的右上角打开，适合多屏使用。</span>
         </div>
+      </div>
+
+      <div class="section-divider"></div>
+
+      <div class="section">
+        <h3 class="section-title">每日便签</h3>
+        <label class="field switch-field">
+          <input data-daily-sticky-enabled type="checkbox" :checked="settings.dailySticky.enabled"
+            :disabled="dailyStickyBusy" @change="handleDailyStickyEnabledChange" />
+          <span>每天定时打开任务便签</span>
+        </label>
+        <label class="field">
+          <span class="field-label">打开时间</span>
+          <input data-daily-sticky-time type="time" :value="settings.dailySticky.time"
+            :disabled="dailyStickyBusy" @change="handleDailyStickyTimeChange" />
+        </label>
+        <label class="field">
+          <span class="field-label">便签默认视图</span>
+          <select data-daily-sticky-section :value="settings.dailySticky.section"
+            :disabled="dailyStickyBusy" @change="handleDailyStickySectionChange">
+            <option v-for="option in dailyStickySections" :key="option.value" :value="option.value">{{ option.label }}</option>
+          </select>
+        </label>
+        <span class="field-hint">到点后按所选视图获取最新任务，并打开便签；创建定时任务需在 uTools 中确认。</span>
+        <span v-if="dailyStickyFeedback" class="field-hint" role="status">{{ dailyStickyFeedback }}</span>
       </div>
 
       <div class="section-divider"></div>

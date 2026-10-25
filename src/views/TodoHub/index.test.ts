@@ -109,6 +109,7 @@ const baseSettings = (): AppSettings => ({
 	stickyWindowPositionPreset: 'auto',
 	showCompleted: false,
 	defaultView: 'list',
+	dailySticky: { ...DEFAULT_SETTINGS.dailySticky },
 	notifyEnabled: true,
 	notificationPreferences: { ...DEFAULT_SETTINGS.notificationPreferences },
 	pomodoroMinutes: 40,

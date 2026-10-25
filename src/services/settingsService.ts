@@ -3,6 +3,8 @@ import type {
 	AccentColor,
 	AppSettings,
 	AppearanceMode,
+	DailyStickySection,
+	DailyStickySettings,
 	FontScale,
 	MainWindowHeightPreset,
 	NormalizedAppSettings,
@@ -120,6 +122,7 @@ const cloneWebhookSettings = (settings: WebhookSettings): WebhookSettings => ({
 
 const createDefaultSettings = (): NormalizedAppSettings => ({
 	...DEFAULT_SETTINGS,
+	dailySticky: { ...DEFAULT_SETTINGS.dailySticky },
 	notificationPreferences: { ...DEFAULT_SETTINGS.notificationPreferences },
 	savedViews: [],
 	webhooks: cloneWebhookSettings(DEFAULT_WEBHOOK_SETTINGS),
@@ -127,6 +130,7 @@ const createDefaultSettings = (): NormalizedAppSettings => ({
 
 const cloneSettings = (settings: NormalizedAppSettings): NormalizedAppSettings => ({
 	...settings,
+	dailySticky: { ...settings.dailySticky },
 	notificationPreferences: { ...settings.notificationPreferences },
 	savedViews: settings.savedViews.map((view) => ({
 		...view,
@@ -168,6 +172,20 @@ const parseWebhookTargetSettings = (
 
 const isDigestTime = (value: unknown): value is string => {
 	return typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+};
+
+const isDailyStickySection = (value: unknown): value is DailyStickySection =>
+	value === 'today' || value === 'week' || value === 'overdue'
+	|| value === 'inbox' || value === 'done' || value === 'archived';
+
+const parseDailyStickySettings = (value: unknown): DailyStickySettings => {
+	const fallback = DEFAULT_SETTINGS.dailySticky;
+	if (!isObjectRecord(value)) return { ...fallback };
+	return {
+		enabled: typeof value.enabled === 'boolean' ? value.enabled : fallback.enabled,
+		time: isDigestTime(value.time) ? value.time : fallback.time,
+		section: isDailyStickySection(value.section) ? value.section : fallback.section,
+	};
 };
 
 const isIanaTimezone = (value: unknown): value is string => {
@@ -351,6 +369,7 @@ const normalizeSettings = (parsed: unknown): NormalizedAppSettings => {
 			defaultView: isTodoView(parsed.defaultView)
 				? parsed.defaultView
 				: DEFAULT_SETTINGS.defaultView,
+			dailySticky: parseDailyStickySettings(parsed.dailySticky),
 			notifyEnabled,
 			notificationPreferences: parseNotificationPreferences(parsed.notificationPreferences, notifyEnabled),
 			pomodoroMinutes: normalizePomodoroMinutes(parsed.pomodoroMinutes),

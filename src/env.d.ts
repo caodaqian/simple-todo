@@ -72,6 +72,10 @@ interface Window {
 	utools?: {
 		onPluginEnter(callback: (action: { code: string; type?: string; payload?: unknown }) => void): void;
 		onPluginOut(callback: (isKill: boolean) => void): void;
+		onScheduleTrigger?(callback: (action: { code: string }) => void): void;
+		requestSchedule?(schedule: { code: string; label: string; trigger: { cron: string } }): Promise<void>;
+		getSchedules?(): Array<{ code: string }>;
+		removeSchedule?(code: string): void;
 		setSubInput?(onChange: (details: { text: string }) => void, placeholder?: string, isFocus?: boolean): boolean;
 		setSubInputValue?(text: string): boolean;
 		subInputFocus?(): boolean;

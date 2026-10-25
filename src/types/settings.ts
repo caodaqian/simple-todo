@@ -2,6 +2,14 @@ export type AppearanceMode = 'light' | 'dark' | 'system';
 
 export type TodoView = 'list' | 'kanban' | 'eisenhower' | 'calendar';
 
+export type DailyStickySection = 'today' | 'week' | 'overdue' | 'inbox' | 'done' | 'archived';
+
+export interface DailyStickySettings {
+	enabled: boolean;
+	time: string;
+	section: DailyStickySection;
+}
+
 export type FontScale = 'compact' | 'standard' | 'comfortable' | 'large';
 
 export type MainWindowHeightPreset = 'compact' | 'standard' | 'spacious' | 'immersive';
@@ -63,6 +71,7 @@ export interface AppSettings {
 	stickyWindowPositionPreset: StickyWindowPositionPreset;
 	showCompleted: boolean;
 	defaultView: TodoView;
+	dailySticky: DailyStickySettings;
 	/** @deprecated Retained for migration from the legacy global notification switch. */
 	notifyEnabled: boolean;
 	notificationPreferences: NotificationPreferences;
@@ -102,6 +111,7 @@ export const DEFAULT_SETTINGS: NormalizedAppSettings = {
 	stickyWindowPositionPreset: 'auto',
 	showCompleted: false,
 	defaultView: 'list',
+	dailySticky: { enabled: false, time: '10:30', section: 'today' },
 	notifyEnabled: true,
 	notificationPreferences: {
 		taskCompleted: true,

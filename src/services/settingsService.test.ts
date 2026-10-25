@@ -54,8 +54,16 @@ describe('settingsService', () => {
 		expect(settings.defaultView).toBe(DEFAULT_SETTINGS.defaultView);
 		expect(settings.pomodoroMinutes).toBe(40);
 		expect(settings.savedViews).toEqual([]);
+		expect(settings.dailySticky).toEqual({ enabled: false, time: '10:30', section: 'today' });
 	});
 
+	it('persists the daily sticky preferences and normalizes invalid values', () => {
+		settingsService.updateSettings({ dailySticky: { enabled: true, time: '08:45', section: 'week' } });
+		expect(settingsService.getSettings().dailySticky).toEqual({ enabled: true, time: '08:45', section: 'week' });
+
+		dbStorage.setItem('jianyue.settings', JSON.stringify({ dailySticky: { enabled: 'yes', time: '25:99', section: 'missing' } }));
+		expect(settingsService.getSettings().dailySticky).toEqual({ enabled: false, time: '10:30', section: 'today' });
+	});
 
 	it('returns default non-sensitive webhook settings', () => {
 		const settings = settingsService.getSettings();
