@@ -2,6 +2,7 @@
 import { Bold, Code, CodeXml, Heading, Italic, Link, List, ListOrdered, Quote, Redo2, Undo2 } from 'lucide-vue-next';
 import { createVNode, nextTick, onBeforeUnmount, onMounted, ref, render, watch, type Component } from 'vue';
 import type Vditor from 'vditor';
+import { getCodeNewlineEdit } from '../services/codeEditingService';
 import { buildMarkdownLink, isSingleHttpUrl } from '../services/linkPasteService';
 import { loadCodeHighlightRuntime, loadMarkdownEditorRuntime } from '../services/markdownEditorRuntime';
 import { createCodeHighlighter, type CodeHighlighter } from '../services/codeHighlightService';
@@ -131,6 +132,65 @@ const focus = (): void => {
 
 const handleInput = (): void => { flush(); };
 
+const setCodeCaret = (code: HTMLElement, offset: number): void => {
+	const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+	while (walker.nextNode()) {
+		const node = walker.currentNode as Text;
+		if (offset <= node.length) {
+			const range = document.createRange();
+			range.setStart(node, offset);
+			range.collapse(true);
+			const selection = window.getSelection();
+			selection?.removeAllRanges();
+			selection?.addRange(range);
+			return;
+		}
+		offset -= node.length;
+	}
+};
+
+const handleCodeKeydown = (event: KeyboardEvent): void => {
+	if (event.key !== 'Enter' || event.defaultPrevented || event.isComposing || composing
+		|| event.ctrlKey || event.metaKey || event.altKey || !ready.value) return;
+	const selection = window.getSelection();
+	if (!selection?.rangeCount) return;
+	const range = selection.getRangeAt(0);
+	const startElement = range.startContainer.nodeType === Node.ELEMENT_NODE
+		? range.startContainer as Element : range.startContainer.parentElement;
+	const code = startElement?.closest<HTMLElement>('.vditor-ir__marker--pre > code');
+	if (!code || !host.value?.contains(code) || !code.contains(range.endContainer)) return;
+	const prefix = document.createRange();
+	prefix.selectNodeContents(code);
+	prefix.setEnd(range.startContainer, range.startOffset);
+	const start = prefix.toString().length;
+	prefix.setEnd(range.endContainer, range.endOffset);
+	const end = prefix.toString().length;
+	const language = code.closest('[data-type="code-block"]')?.querySelector('[data-type="code-block-info"]')?.textContent
+		?.replace(/\u200b/g, '').trim().split(/\s+/)[0] ?? '';
+	const edit = getCodeNewlineEdit((code.textContent ?? '').replace(/\u00a0/g, ' '), start, end, language, event.shiftKey);
+	if (!edit) return;
+	event.preventDefault();
+	event.stopPropagation();
+	setCodeCaret(code, edit.end);
+	const endRange = selection.getRangeAt(0);
+	const replacement = range.cloneRange();
+	replacement.setEnd(endRange.endContainer, endRange.endOffset);
+	selection.removeAllRanges();
+	selection.addRange(replacement);
+	replacement.deleteContents();
+	const container = document.createElement('div');
+	// Vditor's serializer trims ASCII spaces on otherwise empty code lines;
+	// its native NBSP-to-space normalization preserves this editing indentation in Markdown.
+	container.textContent = edit.text.replace(/ /g, '\u00a0');
+	instance?.insertValue(container.innerHTML, false);
+	setCodeCaret(code, edit.caret);
+	// insertValue marks the next native input as handled; render explicitly through its public API.
+	instance?.insertValue('', true);
+	const updatedCode = host.value.querySelector<HTMLElement>('.vditor-ir__marker--pre > code');
+	if (updatedCode === code) setCodeCaret(code, edit.caret);
+	flush();
+	scheduleCodeHighlight();
+};
 const handleCompositionEnd = (): void => {
 	composing = false;
 	flush();
@@ -254,6 +314,7 @@ onMounted(async () => {
 				input?.setAttribute('aria-label', '任务描述');
 				input?.setAttribute('aria-multiline', 'true');
 				input?.addEventListener('click', handleLinkClick, true);
+				input?.addEventListener('keydown', handleCodeKeydown, true);
 				if (input) {
 					codeObserver = new MutationObserver(scheduleCodeHighlight);
 					codeObserver.observe(input, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['class'] });
@@ -279,6 +340,7 @@ onBeforeUnmount(() => {
 	if (highlightTimer) clearTimeout(highlightTimer);
 	codeHighlighter?.destroy();
 	host.value?.querySelector<HTMLElement>('.vditor-ir [contenteditable="true"]')?.removeEventListener('click', handleLinkClick, true);
+	host.value?.querySelector<HTMLElement>('.vditor-ir [contenteditable="true"]')?.removeEventListener('keydown', handleCodeKeydown, true);
 	if (ready.value && instance) {
 		clearTimeout(instance.vditor.ir?.processTimeoutId);
 		clearTimeout(instance.vditor.ir?.hlToolbarTimeoutId);
@@ -372,6 +434,8 @@ defineExpose({ flush, focus });
 .markdown-editor :deep(.vditor-content) { min-width: 0; background: transparent; }
 .markdown-editor :deep(.vditor-ir) { min-width: 0; max-height: min(48vh, 520px); overflow: auto; }
 .markdown-editor :deep(.vditor-ir .vditor-reset) { min-height: 240px; padding: 12px 14px !important; color: var(--color-text-primary); background: transparent; font-family: inherit; font-size: var(--text-sm); line-height: 1.7; overflow-wrap: anywhere; letter-spacing: 0; }
+.markdown-editor :deep(.vditor-ir__marker--pre) { min-width: 0; max-width: 100%; }
+.markdown-editor :deep(.vditor-ir__marker--pre > code) { box-sizing: border-box; max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal; tab-size: 2; }
 .markdown-editor :deep(.vditor-reset h1) { font-size: 1.4em; }
 .markdown-editor :deep(.vditor-reset h2) { font-size: 1.25em; }
 .markdown-editor :deep(.vditor-reset h3) { font-size: 1.1em; }

@@ -288,6 +288,65 @@ describe('TaskEditor 自动保存', () => {
 		}
 	});
 
+	it.each([
+		['  {|}', '  {\n    |\n  }', false],
+		['  [|]', '  [\n    |\n  ]', false],
+		['  "a": 1,|', '  "a": 1,\n  |', false],
+		['  {|}', '  {\n|}', true],
+	])('代码回车 %s 保持正确光标并立即保存 Markdown', async (marked, expected, shift) => {
+		const task = taskService.create({ title: '回车验收', status: 'todo', priority: 'medium', tags: [], group: '', description: '```json\n' + marked.replace('|', '') + '\n```' });
+		const editor = await mountEditor(task);
+		const input = await getDescriptionInput(editor);
+		const code = input.querySelector('code')!;
+		input.focus();
+		const range = document.createRange();
+		range.setStart(code.firstChild!, marked.indexOf('|'));
+		range.collapse(true);
+		window.getSelection()!.removeAllRanges();
+		window.getSelection()!.addRange(range);
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', shiftKey: shift, bubbles: true, cancelable: true }));
+		const updatedCode = input.querySelector('code')!;
+		expect(updatedCode.textContent?.replace(/\u00a0/g, ' ')).toBe(expected.replace('|', '') + '\n');
+		const caret = document.createRange();
+		caret.selectNodeContents(updatedCode);
+		caret.setEnd(window.getSelection()!.anchorNode!, window.getSelection()!.anchorOffset);
+		expect(caret.toString().length).toBe(expected.indexOf('|'));
+		editor.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click();
+		expect(taskService.getById(task.id)?.description).toBe('```json\n' + expected.replace('|', '') + '\n```\n');
+	});
+
+	it('代码正文多文本节点和同行选区回车只替换选中内容', async () => {
+		const task = taskService.create({ title: '选区验收', status: 'todo', priority: 'medium', tags: [], group: '', description: '```json\n  abcdef\n```' });
+		const editor = await mountEditor(task);
+		const input = await getDescriptionInput(editor);
+		const code = input.querySelector('code')!;
+		code.replaceChildren(document.createTextNode('  ab'), document.createTextNode('cdef\n'));
+		const range = document.createRange();
+		range.setStart(code.firstChild!, 3);
+		range.setEnd(code.lastChild!, 2);
+		window.getSelection()!.removeAllRanges();
+		window.getSelection()!.addRange(range);
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+		expect(input.querySelector('code')?.textContent?.replace(/\u00a0/g, ' ')).toBe('  a\n  ef\n');
+		editor.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click();
+		expect(taskService.getById(task.id)?.description).toBe('```json\n  a\n  ef\n```\n');
+	});
+
+	it('代码回车中的 HTML 符号保持纯文本，不解析为元素', async () => {
+		const task = taskService.create({ title: '文本安全', status: 'todo', priority: 'medium', tags: [], group: '', description: '```js\n  if (a < b && c > d) {}\n```' });
+		const editor = await mountEditor(task);
+		const input = await getDescriptionInput(editor);
+		const code = input.querySelector('code')!;
+		const range = document.createRange();
+		range.setStart(code.firstChild!, code.textContent!.indexOf('}') );
+		range.collapse(true);
+		window.getSelection()!.removeAllRanges();
+		window.getSelection()!.addRange(range);
+		input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+		expect(input.querySelector('code')?.textContent).toContain('if (a < b && c > d)');
+		expect(input.querySelector('code')?.children).toHaveLength(0);
+	});
+
 	it('描述只有一个即时渲染输入区，不提供源码或模式切换', async () => {
 		const editor = await mountEditor();
 		expect(editor.querySelectorAll('.vditor-ir [contenteditable="true"]')).toHaveLength(1);
