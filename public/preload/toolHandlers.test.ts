@@ -1440,6 +1440,59 @@ describe('MCP three-level task hierarchy', () => {
 	let db: ReturnType<typeof createDb>;
 	beforeEach(() => { db = createDb(); });
 
+	it.each(['complete', 'update', 'subtask', 'bulk'])(
+		'%s completes a third-level leaf while its ancestors and siblings remain incomplete',
+		(entry) => {
+			seedTask(db, { id: 'root', status: 'doing' });
+			seedTask(db, { id: 'second', parentTaskId: 'root', status: 'doing' });
+			seedTask(db, { id: 'third', parentTaskId: 'second', status: 'doing' });
+			seedTask(db, { id: 'parallel-third', parentTaskId: 'second', status: 'todo' });
+			if (entry === 'complete') completeTaskHandler(db, { task_id: 'third' });
+			if (entry === 'update') updateTaskHandler(db, { task_id: 'third', status: 'done' });
+			if (entry === 'subtask') updateSubtaskHandler(db, { task_id: 'second', subtask_id: 'third', completed: true });
+			if (entry === 'bulk') bulkUpdateHandler(db, { task_ids: ['third'], status: 'done' });
+			const tasks = db.snapshot() as Array<{ id: string; status: string }>;
+			expect(tasks.find((task) => task.id === 'third')?.status).toBe('done');
+			expect(tasks.find((task) => task.id === 'second')?.status).toBe('doing');
+			expect(tasks.find((task) => task.id === 'root')?.status).toBe('doing');
+			expect(tasks.find((task) => task.id === 'parallel-third')?.status).toBe('todo');
+		},
+	);
+
+	it.each(['complete', 'update', 'subtask', 'bulk'])(
+		'%s completes only the selected branch when parallel branches remain active',
+		(entry) => {
+			seedTask(db, { id: 'root', status: 'doing' });
+			seedTask(db, { id: 'second', parentTaskId: 'root', status: 'doing' });
+			seedTask(db, { id: 'third', parentTaskId: 'second', status: 'done' });
+			seedTask(db, { id: 'parallel', parentTaskId: 'root', status: 'doing' });
+			seedTask(db, { id: 'parallel-third', parentTaskId: 'parallel', status: 'todo' });
+			if (entry === 'complete') completeTaskHandler(db, { task_id: 'second' });
+			if (entry === 'update') updateTaskHandler(db, { task_id: 'second', status: 'done' });
+			if (entry === 'subtask') updateSubtaskHandler(db, { task_id: 'root', subtask_id: 'second', completed: true });
+			if (entry === 'bulk') bulkUpdateHandler(db, { task_ids: ['second'], status: 'done' });
+			const tasks = db.snapshot() as Array<{ id: string; status: string }>;
+			expect(tasks.find((task) => task.id === 'second')?.status).toBe('done');
+			expect(tasks.find((task) => task.id === 'root')?.status).toBe('doing');
+			expect(tasks.find((task) => task.id === 'parallel')?.status).toBe('doing');
+			expect(tasks.find((task) => task.id === 'parallel-third')?.status).toBe('todo');
+		},
+	);
+
+	it.each(['complete', 'update', 'subtask', 'bulk'])(
+		'%s blocks a second-level task only for its own incomplete third-level tasks',
+		(entry) => {
+			seedTask(db, { id: 'root', status: 'doing' });
+			seedTask(db, { id: 'second', parentTaskId: 'root', status: 'doing' });
+			seedTask(db, { id: 'third', parentTaskId: 'second', status: 'todo' });
+			if (entry === 'complete') expect(() => completeTaskHandler(db, { task_id: 'second' })).toThrow('未完成子任务');
+			if (entry === 'update') expect(() => updateTaskHandler(db, { task_id: 'second', status: 'done' })).toThrow('未完成子任务');
+			if (entry === 'subtask') expect(() => updateSubtaskHandler(db, { task_id: 'root', subtask_id: 'second', status: 'done' })).toThrow('未完成子任务');
+			if (entry === 'bulk') expect(bulkUpdateHandler(db, { task_ids: ['second'], status: 'done' })).toMatchObject({ updated: 0, blocked: ['second'] });
+			expect((db.snapshot() as Array<{ id: string; status: string }>).find((task) => task.id === 'second')?.status).toBe('doing');
+		},
+	);
+
 	it('creates a third-level task and rejects a fourth-level task', () => {
 		seedTask(db, { id: 'root' });
 		seedTask(db, { id: 'second', parentTaskId: 'root' });

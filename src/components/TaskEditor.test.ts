@@ -55,6 +55,50 @@ beforeAll(() => {
 });
 
 describe('TaskEditor three-level navigation', () => {
+	it('completes a second-level task from its own details while a parallel branch remains incomplete', async () => {
+		const root = taskService.create({ title: '一级任务', status: 'doing', priority: 'medium', tags: [], group: '', description: '' });
+		const second = taskService.addSubtask(root.id, '当前二级任务')!;
+		const parallel = taskService.addSubtask(root.id, '并行二级任务')!;
+		taskService.addSubtask(parallel.id, '并行三级任务');
+		taskService.changeStatus(second.id, 'doing');
+		const editor = await mountEditor(taskService.getById(second.id)!);
+		editor.querySelector<HTMLButtonElement>('.title-workspace-actions .task-quick-actions__status--doing')!.click();
+		await nextTick();
+		expect(taskService.getById(second.id)?.status).toBe('done');
+		expect(taskService.getById(parallel.id)?.status).toBe('todo');
+		expect(document.querySelector('.completion-blocked-dialog')).toBeNull();
+	});
+
+	it('completes a second-level task from its parent details while a sibling remains incomplete', async () => {
+		const root = taskService.create({ title: '一级任务', status: 'doing', priority: 'medium', tags: [], group: '', description: '' });
+		const second = taskService.addSubtask(root.id, '当前二级任务')!;
+		const parallel = taskService.addSubtask(root.id, '并行二级任务')!;
+		taskService.changeStatus(second.id, 'doing');
+		const editor = await mountEditor(taskService.getById(root.id)!);
+		editor.querySelector<HTMLButtonElement>('.subtask-item .task-quick-actions__status--doing')!.click();
+		await nextTick();
+		expect(taskService.getById(second.id)?.status).toBe('done');
+		expect(taskService.getById(parallel.id)?.status).toBe('todo');
+		expect(taskService.getById(root.id)?.status).toBe('doing');
+		expect(document.querySelector('.completion-blocked-dialog')).toBeNull();
+	});
+
+	it('shows only the selected second-level task and its children when completion is blocked', async () => {
+		const root = taskService.create({ title: '一级任务', status: 'doing', priority: 'medium', tags: [], group: '', description: '' });
+		const second = taskService.addSubtask(root.id, '当前二级任务')!;
+		taskService.addSubtask(second.id, '当前三级任务');
+		taskService.addSubtask(root.id, '并行二级任务');
+		taskService.changeStatus(second.id, 'doing');
+		const editor = await mountEditor(taskService.getById(root.id)!);
+		editor.querySelector<HTMLButtonElement>('.subtask-item .task-quick-actions__status--doing')!.click();
+		await nextTick();
+		expect(taskService.getById(second.id)?.status).toBe('doing');
+		const dialog = document.querySelector('.completion-blocked-dialog')!;
+		expect(dialog.textContent).toContain('当前二级任务');
+		expect(dialog.textContent).toContain('待办 1 项');
+		expect(dialog.textContent).not.toContain('并行二级任务');
+	});
+
 	it('shows the child input without a third-level hint for a root task', async () => {
 		const root = taskService.create({ title: '一级任务', status: 'todo', priority: 'medium', tags: [], group: '', description: '' });
 		taskService.addSubtask(root.id, '二级任务');

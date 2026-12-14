@@ -978,6 +978,43 @@ describe('three-level task hierarchy', () => {
 		vi.restoreAllMocks();
 	});
 
+	it.each(['changeStatus', 'update', 'updateSubtask', 'bulkUpdate'] as const)(
+		'%s completes a second-level task without requiring parallel branches to finish',
+		(entry) => {
+			taskService.replaceAll([
+				createTaskFixture({ id: 'root', status: 'doing' }),
+				createTaskFixture({ id: 'second', parentTaskId: 'root', status: 'doing' }),
+				createTaskFixture({ id: 'third', parentTaskId: 'second', status: 'done' }),
+				createTaskFixture({ id: 'parallel', parentTaskId: 'root', status: 'doing' }),
+				createTaskFixture({ id: 'parallel-third', parentTaskId: 'parallel', status: 'todo' }),
+			]);
+			if (entry === 'changeStatus') taskService.changeStatus('second', 'done');
+			if (entry === 'update') taskService.update('second', { status: 'done' });
+			if (entry === 'updateSubtask') taskService.updateSubtask('root', 'second', true);
+			if (entry === 'bulkUpdate') taskService.bulkUpdate(['second'], { status: 'done' });
+			expect(taskService.getById('second')?.status).toBe('done');
+			expect(taskService.getById('root')?.status).toBe('doing');
+			expect(taskService.getById('parallel')?.status).toBe('doing');
+			expect(taskService.getById('parallel-third')?.status).toBe('todo');
+		},
+	);
+
+	it.each(['second', 'third'])(
+		'completes the leaf %s even when ancestors and siblings are incomplete',
+		(taskId) => {
+			taskService.replaceAll([
+				createTaskFixture({ id: 'root', status: 'doing' }),
+				createTaskFixture({ id: 'second', parentTaskId: 'root', status: 'doing' }),
+				createTaskFixture({ id: 'parallel', parentTaskId: 'root', status: 'todo' }),
+				createTaskFixture({ id: 'third', parentTaskId: 'parallel', status: 'doing' }),
+				createTaskFixture({ id: 'parallel-third', parentTaskId: 'parallel', status: 'todo' }),
+			]);
+			expect(taskService.changeStatus(taskId, 'done')?.status).toBe('done');
+			expect(taskService.getById('root')?.status).toBe('doing');
+			expect(taskService.getById('parallel-third')?.status).toBe('todo');
+		},
+	);
+
 	it('allows a third-level task but rejects a fourth-level child', () => {
 		taskService.replaceAll([createTaskFixture({ id: 'root' })]);
 		const second = taskService.addSubtask('root', '二级')!;

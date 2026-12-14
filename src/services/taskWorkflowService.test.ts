@@ -167,6 +167,24 @@ describe('taskWorkflowService', () => {
 	});
 
 	describe('getBlockedCompletionInfo', () => {
+		it('counts only descendants of the task being completed, excluding ancestors and parallel branches', () => {
+			const parent = makeTask({ id: 'second', title: '当前二级任务', parentTaskId: 'root', status: 'doing' });
+			taskService.replaceAll([
+				makeTask({ id: 'root', status: 'doing' }),
+				parent,
+				makeTask({ id: 'third', parentTaskId: 'second', status: 'todo' }),
+				makeTask({ id: 'parallel', parentTaskId: 'root', status: 'doing' }),
+				makeTask({ id: 'parallel-third', parentTaskId: 'parallel', status: 'todo' }),
+			]);
+			expect(taskWorkflowService.changeStatus('second', 'done')).toBeNull();
+			expect(taskWorkflowService.getBlockedCompletionInfo('second')).toEqual({ parent, doingCount: 0, todoCount: 1 });
+			expect(taskWorkflowService.changeStatus('third', 'done')?.status).toBe('done');
+			expect(taskWorkflowService.getBlockedCompletionInfo('second')).toBeNull();
+			expect(taskWorkflowService.changeStatus('second', 'done')?.status).toBe('done');
+			expect(taskService.getById('root')?.status).toBe('doing');
+			expect(taskService.getById('parallel')?.status).toBe('doing');
+		});
+
 		it('returns parent and counts of doing/todo direct children', () => {
 			const parent = makeTask({ id: 'parent', title: '整理计划', status: 'doing' });
 			const doingChild = makeTask({ id: 'child-doing', parentTaskId: parent.id, status: 'doing' });
