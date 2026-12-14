@@ -415,6 +415,13 @@ class SettingsService {
 		return cloneSettings(settings);
 	}
 
+	refreshAppearance(): void {
+		const { appearanceMode, accentColor, fontScale } = this.getSettings();
+		const current = this.settingsRef.value;
+		if (current.appearanceMode === appearanceMode && current.accentColor === accentColor && current.fontScale === fontScale) return;
+		this.settingsRef.value = { ...current, appearanceMode, accentColor, fontScale };
+	}
+
 	saveSettings(settings: AppSettings): void {
 		const nextSettings = normalizeSettings(settings);
 		this.memorySettings = nextSettings;

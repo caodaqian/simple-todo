@@ -76,7 +76,7 @@ select {
   border: 0;
   border-radius: var(--radius-sm);
   padding: 0;
-  background: var(--color-bg-base);
+  background: transparent;
   color: inherit;
   font: inherit;
   cursor: pointer;

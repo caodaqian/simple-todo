@@ -83,8 +83,9 @@ describe('stickyWindowService', () => {
 		const command = (detail: string) => handleStickyWindowCommand(new CustomEvent('jianyue:sticky-window-command', { detail }));
 		command('toggle-pin');
 		expect(pinned).toBe(false);
+		expect(size).toEqual([510, 640]);
 		command('toggle-collapse');
-		expect(size[1]).toBeLessThanOrEqual(50);
+		expect(size).toEqual([280, 42]);
 		expect(win.webContents.send).toHaveBeenCalledWith('jianyue:sticky-window-state', { pinned: false, collapsed: true });
 		command('toggle-collapse');
 		expect(size).toEqual([510, 640]);

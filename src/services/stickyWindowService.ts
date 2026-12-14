@@ -15,6 +15,8 @@ interface StickyWindowInitPayload {
 
 export type StickyWindowOpenResult = { ok: true } | { ok: false; reason: 'utools-unavailable' | 'create-failed' };
 
+const COLLAPSED_SIZE = { width: 280, height: 42 };
+
 let stickyWindow: StickyWindow | null = null;
 let stickyWindowReady = false;
 let pendingInitPayload: StickyWindowInitPayload | null = null;
@@ -83,11 +85,12 @@ const toggleCollapsed = (win: StickyWindow): void => {
 	const size = win.getSize();
 	const minimum = win.getMinimumSize();
 	// Shrink the native hit area, not just the page inside the window.
-	const width = Math.min(size[0], 300);
+	const width = Math.min(size[0], COLLAPSED_SIZE.width);
+	const height = COLLAPSED_SIZE.height;
 	expandedBounds = { size, minimum };
 	try {
-		win.setMinimumSize(width, 42);
-		win.setSize(width, 42);
+		win.setMinimumSize(width, height);
+		win.setSize(width, height);
 		win.setResizable(false);
 	} catch (error) {
 		restoreExpandedSize(win);
@@ -199,6 +202,7 @@ export const openStickyNoteWindow = (source: StickyNoteSource): StickyWindowOpen
 			minimizable: true,
 			resizable: true,
 			alwaysOnTop: pinned,
+			acceptFirstMouse: true,
 			skipTaskbar: false,
 			autoHideMenuBar: true,
 			backgroundColor: '#00000000',

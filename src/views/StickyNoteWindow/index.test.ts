@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createApp, nextTick, type App } from 'vue';
+import { createApp, defineComponent, h, nextTick, type App, type Component } from 'vue';
+import { useTheme } from '../../composables/useTheme';
+import { useWindowPreferences } from '../../composables/useWindowPreferences';
 import { taskService } from '../../services/taskService';
 import { settingsService } from '../../services/settingsService';
 import { stickyNoteService } from '../../services/stickyNoteService';
+import { STORAGE_KEYS } from '../../services/storageKeys';
+import { DEFAULT_SETTINGS, type AppSettings } from '../../types/settings';
 import type { Task } from '../../types/task';
 import StickyNoteWindow from './index.vue';
 
@@ -24,10 +28,10 @@ describe('StickyNoteWindow', () => {
 	let app: App<Element> | null = null;
 	let root: HTMLDivElement | null = null;
 
-	const mount = async (): Promise<void> => {
+	const mount = async (component: Component = StickyNoteWindow): Promise<void> => {
 		root = document.createElement('div');
 		document.body.append(root);
-		app = createApp(StickyNoteWindow);
+		app = createApp(component);
 		app.mount(root);
 		await nextTick();
 	};
@@ -61,21 +65,79 @@ describe('StickyNoteWindow', () => {
 		expect(root!.querySelector('.sticky-body')?.textContent).toContain('工作任务');
 	});
 
-	it('requests native window actions and reflects confirmed fold and pin states in the header', async () => {
+	it.each(['custom', 'browser'])('requests native window actions from a %s window', async (windowType) => {
 		const sendToParent = vi.fn();
-		Object.defineProperty(window, 'utools', { configurable: true, value: { getWindowType: () => 'browser', sendToParent } });
+		Object.defineProperty(window, 'utools', { configurable: true, value: { getWindowType: () => windowType, sendToParent } });
 		await mount();
-		for (const [label, command] of [['取消置顶', 'toggle-pin'], ['折叠便签', 'toggle-collapse'], ['最小化便签', 'minimize']]) {
-			const button = root!.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+		expect(sendToParent).toHaveBeenCalledWith('jianyue:sticky-window-command', 'get-state');
+		for (const [title, command] of [['取消置顶', 'toggle-pin'], ['折叠便签', 'toggle-collapse'], ['最小化便签', 'minimize']]) {
+			const button = root!.querySelector<HTMLButtonElement>(`button[title="${title}"]`);
 			expect(button).not.toBeNull();
 			button!.click();
 			expect(sendToParent).toHaveBeenCalledWith('jianyue:sticky-window-command', command);
 		}
-		window.dispatchEvent(new CustomEvent('jianyue:sticky-window-state', { detail: { pinned: false, collapsed: true } }));
+		window.dispatchEvent(new CustomEvent('jianyue:sticky-window-state', { detail: { pinned: false, collapsed: false } }));
 		await nextTick();
-		expect(root!.querySelector('[aria-label="置顶便签"]')?.getAttribute('aria-pressed')).toBe('false');
-		expect(root!.querySelector('[aria-label="展开便签"]')).not.toBeNull();
+		expect(root!.querySelector('[title="置顶便签"]')?.getAttribute('aria-pressed')).toBe('false');
+		expect(root!.querySelector('[aria-label="折叠便签"]')?.getAttribute('aria-expanded')).toBe('true');
+	});
+
+	it('shows one task when folded and returns to the open detail when expanded', async () => {
+		window.sessionStorage.setItem('jianyue.sticky.init', JSON.stringify({
+			type: 'sticky-note', source: { sourceKind: 'current', title: '收集箱', view: 'list', section: 'inbox', filter: {}, updatedAt: 1 },
+		}));
+		vi.spyOn(taskService, 'getAll').mockReturnValue([
+			task({ id: 'later', title: '准备材料', priority: 'low' }),
+			task({ id: 'first', title: '核对交付', priority: 'high' }),
+		]);
+		await mount();
+		const setCollapsed = async (collapsed: boolean) => {
+			window.dispatchEvent(new CustomEvent('jianyue:sticky-window-state', { detail: { pinned: false, collapsed } }));
+			await nextTick();
+		};
+		await setCollapsed(true);
+		expect(root!.querySelector('.sticky-folded-title')?.textContent).toBe('核对交付');
 		expect(root!.querySelector<HTMLElement>('.sticky-body')?.style.display).toBe('none');
+		await setCollapsed(false);
+		root!.querySelector<HTMLButtonElement>('[data-task-id="later"]')!.click();
+		await nextTick();
+		await setCollapsed(true);
+		expect(root!.querySelector('.sticky-folded-title')?.textContent).toBe('准备材料');
+		expect(root!.querySelector<HTMLElement>('.sticky-detail')?.style.display).toBe('none');
+		await setCollapsed(false);
+		expect(root!.querySelector('.sticky-detail__title')?.textContent).toBe('准备材料');
+		expect(root!.querySelector<HTMLElement>('.sticky-detail')?.style.display).not.toBe('none');
+	});
+
+	it('updates the open note when the main window changes appearance settings', async ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		let saved: AppSettings = { ...DEFAULT_SETTINGS, appearanceMode: 'light', accentColor: 'teal', fontScale: 'compact' };
+		Object.defineProperty(window, 'utools', { configurable: true, value: {
+			dbStorage: { getItem: (key: string) => key === STORAGE_KEYS.SETTINGS ? JSON.stringify(saved) : null },
+		} });
+		const settings = settingsService.getSettingsRef();
+		const original = settings.value;
+		settings.value = settingsService.getSettings();
+		const html = document.documentElement;
+		onTestFinished(() => {
+			settings.value = original;
+			html.removeAttribute('data-theme');
+			html.removeAttribute('data-accent');
+			html.removeAttribute('data-font-scale');
+			html.style.removeProperty('color-scheme');
+		});
+		await mount(defineComponent({
+			setup() {
+				useTheme();
+				useWindowPreferences();
+				return () => h(StickyNoteWindow);
+			},
+		}));
+		expect(html.dataset).toMatchObject({ theme: 'latte', accent: 'teal', fontScale: 'compact' });
+
+		saved = { ...saved, appearanceMode: 'dark', accentColor: 'blue', fontScale: 'large' };
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(html.dataset).toMatchObject({ theme: 'mocha', accent: 'blue', fontScale: 'large' });
 	});
 
 	it('清单突出任务、描述摘要和子任务进度，子任务在父任务详情中显示', async () => {
@@ -312,6 +374,7 @@ describe('StickyNoteWindow', () => {
 		root?.remove();
 		app = null;
 		root = null;
+		Reflect.deleteProperty(window, 'utools');
 		vi.restoreAllMocks();
 	});
 

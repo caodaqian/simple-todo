@@ -8,6 +8,7 @@ import PomodoroStatusPill from '../../components/PomodoroStatusPill.vue';
 import TaskCompletionBlockedModal from '../../components/TaskCompletionBlockedModal.vue';
 import { useCompletionBlockedModal } from '../../composables/useCompletionBlockedModal';
 import { renderMarkdown } from '../../services/markdownService';
+import { settingsService } from '../../services/settingsService';
 import { stickyNoteService } from '../../services/stickyNoteService';
 import { buildStickyTaskGroups } from '../../services/stickyViewProjection';
 import { getOrderedChildren } from '../../services/taskOrderService';
@@ -55,9 +56,10 @@ const readInitSource = (): StickyNoteSource | null => {
 
 const source = ref(readInitSource() ?? stickyNoteService.getSource());
 const nativeState = ref<StickyWindowState>({ pinned: true, collapsed: false });
-const isChildWindow = computed(() => !!window.utools?.sendToParent && window.utools.getWindowType?.() === 'browser');
+// App only mounts this view on the sticky route. Check the IPC capability rather than the runtime's window-type label.
+const isChildWindow = typeof window.utools?.sendToParent === 'function';
 const requestWindowAction = (command: StickyWindowCommand): void => {
-  if (isChildWindow.value) window.utools?.sendToParent?.(STICKY_WINDOW_COMMAND, command);
+  if (isChildWindow) window.utools?.sendToParent?.(STICKY_WINDOW_COMMAND, command);
 };
 const handleWindowState = (event: Event): void => {
   const state: unknown = (event as CustomEvent<unknown>).detail;
@@ -86,6 +88,7 @@ const visibleGroups = computed(() => {
 });
 const totalCount = computed(() => visibleGroups.value.reduce((sum, group) => sum + group.tasks.length, 0));
 const activeDetailTask = computed(() => tasks.value.find((task) => task.id === detailPath.value.at(-1)) ?? null);
+const foldedTask = computed(() => activeDetailTask.value ?? visibleGroups.value[0]?.tasks[0]?.task);
 const detailBreadcrumb = computed(() => activeDetailTask.value ? getTaskPath(activeDetailTask.value.id, tasks.value) : []);
 const activeDetailChildren = computed(() => activeDetailTask.value
   ? getOrderedChildren(activeDetailTask.value.id, tasks.value)
@@ -119,6 +122,8 @@ const priorityLabels: Record<TaskPriority, string> = {
 };
 
 const load = (): void => {
+  // The main UI and the sticky note have separate reactive settings instances.
+  settingsService.refreshAppearance();
   if (subtaskDragActive.value) return;
   tasks.value = taskService.getAll();
 };
@@ -149,9 +154,8 @@ const handleStickyInit = (event: Event): void => {
 const notifyParentChanged = (): void => {
   window.dispatchEvent(new CustomEvent(TASKS_CHANGED_EVENT));
   try {
-    const utools = window.utools;
-    if (utools?.getWindowType?.() === 'browser') {
-      utools.sendToParent?.(TASKS_CHANGED_EVENT);
+    if (isChildWindow) {
+      window.utools?.sendToParent?.(TASKS_CHANGED_EVENT);
     }
   } catch {
     // Cross-window refresh is best effort.
@@ -223,7 +227,7 @@ const addDetailSubtask = (): void => {
 
 const openInMainEditor = (): void => {
   const task = activeDetailTask.value;
-  if (!task || !isChildWindow.value) return;
+  if (!task || !isChildWindow) return;
   window.utools?.sendToParent?.('jianyue:open-task', task.id);
 };
 
@@ -247,7 +251,7 @@ const openFromContextMenu = (event: MouseEvent, taskId: string): void => {
 };
 
 const handleStickyKeydown = (event: KeyboardEvent): void => {
-  if (event.key !== 'Escape' || detailPath.value.length === 0 || blockedInfo.value) return;
+  if (event.key !== 'Escape' || nativeState.value.collapsed || detailPath.value.length === 0 || blockedInfo.value) return;
   event.preventDefault();
   closeDetail();
 };
@@ -322,25 +326,28 @@ onUnmounted(() => {
 <template>
   <section class="sticky-window" :class="{ 'is-collapsed': nativeState.collapsed }">
     <header class="sticky-header">
-      <strong v-if="nativeState.collapsed" class="sticky-folded-title">{{ activeDetailTask?.title ?? source.title }}</strong>
+      <div v-if="nativeState.collapsed" class="sticky-folded-task" :class="{ 'is-done': foldedTask?.status === 'done' }">
+        <span v-if="foldedTask" class="priority-dot" :class="[foldedTask.priority, { done: foldedTask.status === 'done' }]" aria-hidden="true" />
+        <strong class="sticky-folded-title" :title="foldedTask?.title">{{ foldedTask?.title ?? '暂无任务' }}</strong>
+      </div>
       <StickyViewPicker v-else-if="!activeDetailTask" :source="source" :count="totalCount" @change="changeView" />
-      <button v-else ref="detailBackRef" type="button" class="sticky-detail__close" aria-label="返回"
+      <button v-else ref="detailBackRef" type="button" class="btn btn-ghost sticky-detail__close" aria-label="返回"
         @click="closeDetail">
         <AppIcon name="chevronLeft" :size="17" />
         <span>{{ detailPath.length > 1 ? '返回任务' : `返回${source.title}` }}</span>
       </button>
       <div class="sticky-window-actions">
         <template v-if="isChildWindow">
-          <button type="button" class="sticky-close" :aria-pressed="nativeState.pinned"
-            :title="nativeState.pinned ? '取消置顶' : '置顶便签'" :aria-label="nativeState.pinned ? '取消置顶' : '置顶便签'"
+          <button type="button" class="btn-icon sticky-window-button" :aria-pressed="nativeState.pinned"
+            :title="nativeState.pinned ? '取消置顶' : '置顶便签'" aria-label="便签置顶"
             @click="requestWindowAction('toggle-pin')"><AppIcon :name="nativeState.pinned ? 'pin' : 'pinOff'" :size="16" /></button>
-          <button type="button" class="sticky-close" :aria-expanded="!nativeState.collapsed"
+          <button type="button" class="btn-icon sticky-window-button" :aria-expanded="!nativeState.collapsed"
             :title="nativeState.collapsed ? '展开便签' : '折叠便签'" :aria-label="nativeState.collapsed ? '展开便签' : '折叠便签'"
             @click="requestWindowAction('toggle-collapse')"><AppIcon :name="nativeState.collapsed ? 'chevronDown' : 'chevronUp'" :size="16" /></button>
-          <button type="button" class="sticky-close" title="最小化便签" aria-label="最小化便签"
+          <button type="button" class="btn-icon sticky-window-button" title="最小化便签" aria-label="最小化便签"
             @click="requestWindowAction('minimize')"><AppIcon name="minus" :size="16" /></button>
         </template>
-        <button type="button" class="sticky-close" title="关闭便签" aria-label="关闭便签" @click="closeWindow">
+        <button type="button" class="btn-icon sticky-window-button" title="关闭便签" aria-label="关闭便签" @click="closeWindow">
           <AppIcon name="x" :size="16" />
         </button>
       </div>
@@ -409,13 +416,13 @@ onUnmounted(() => {
         <span v-for="tag in activeDetailTask.tags" :key="tag" class="tag-chip">{{ tag }}</span>
       </div>
       <div class="sticky-detail__actions">
-        <button v-if="isChildWindow" type="button" class="sticky-detail__edit-main" @click="openInMainEditor">在主界面编辑</button>
-        <button type="button" class="sticky-detail__complete" :aria-pressed="activeDetailTask.status === 'done'"
+        <button v-if="isChildWindow" type="button" class="btn btn-ghost sticky-detail__edit-main" @click="openInMainEditor">在主界面编辑</button>
+        <button type="button" class="btn btn-secondary sticky-detail__complete" :aria-pressed="activeDetailTask.status === 'done'"
           @click="toggleDone(activeDetailTask)">
           <AppIcon :name="activeDetailTask.status === 'done' ? 'checkCircle2' : 'circle'" :size="17" />
           {{ activeDetailTask.status === 'done' ? '已完成 · 点击恢复' : '完成任务' }}
         </button>
-        <button v-if="activeDetailTask.status !== 'done'" type="button" class="sticky-detail__status"
+        <button v-if="activeDetailTask.status !== 'done'" type="button" class="btn btn-ghost sticky-detail__status"
           :aria-label="activeDetailTask.status === 'doing' ? '改为待办' : '开始任务'"
           @click="handleStatusChange(activeDetailTask, activeDetailTask.status === 'doing' ? 'todo' : 'doing')">
           {{ activeDetailTask.status === 'doing' ? '改为待办' : '开始任务' }}
@@ -517,7 +524,7 @@ onUnmounted(() => {
   position: relative;
   height: 100vh;
   overflow: hidden;
-  background: var(--color-bg-base);
+  background: var(--color-bg-app);
   color: var(--color-text-primary);
   border: 1px solid var(--color-border-default);
   border-radius: var(--radius-lg);
@@ -532,17 +539,42 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
+  min-height: 54px;
   padding: var(--space-2) var(--space-3);
-  background: var(--color-accent-soft);
   border-bottom: 1px solid var(--color-border-subtle);
   flex-shrink: 0;
+}
+
+.is-collapsed .sticky-header {
+  height: 100%;
+  min-height: 0;
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 0;
 }
 
 .sticky-window-actions {
   display: flex;
   flex-shrink: 0;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
+}
+
+.sticky-folded-task {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  padding-inline-start: var(--space-1);
+  font-size: var(--text-base);
+}
+
+.sticky-folded-task.is-done {
+  color: var(--color-text-muted);
+  text-decoration: line-through;
+}
+
+.sticky-folded-title {
+  font-weight: 600;
 }
 
 .sticky-folded-title,
@@ -553,27 +585,13 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-.sticky-window-actions [aria-pressed="true"] {
+.sticky-window-button {
+  -webkit-app-region: no-drag;
+}
+
+.sticky-window-button[aria-pressed="true"] {
   color: var(--color-accent);
   background: var(--color-accent-soft);
-}
-
-.sticky-close {
-  -webkit-app-region: no-drag;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border: 1px solid var(--color-border-default);
-  border-radius: var(--radius-sm);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--color-text-secondary);
-}
-
-.sticky-close:hover {
-  color: var(--color-text-primary);
-  background: var(--color-bg-hover);
 }
 
 .sticky-timer {
@@ -692,20 +710,11 @@ onUnmounted(() => {
 
 .sticky-detail__close {
   -webkit-app-region: no-drag;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: none;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--color-text-muted);
-}
-
-.sticky-detail__close:hover {
-  color: var(--color-text-primary);
-  background: var(--color-bg-hover);
+  min-width: 0;
+  min-height: 34px;
+  padding-inline: var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: 600;
 }
 
 .sticky-detail__meta {
@@ -763,19 +772,10 @@ onUnmounted(() => {
 }
 
 @media (max-height: 340px) {
-  .sticky-header {
-    padding: 6px var(--space-2);
-  }
-
   .sticky-timer,
   .sticky-group__header,
   .sticky-task__meta {
     display: none;
-  }
-
-  .sticky-close {
-    width: 24px;
-    height: 24px;
   }
 
   .sticky-body {
@@ -799,19 +799,6 @@ onUnmounted(() => {
 }
 
 /* 便签清单：让任务标题与下一步动作成为视觉中心。 */
-.sticky-header {
-  min-height: 54px;
-  padding: 9px 14px;
-  background: var(--color-bg-base);
-}
-
-.is-collapsed .sticky-header {
-  height: 100%;
-  min-height: 0;
-  padding: 4px 8px;
-  border-bottom: 0;
-}
-
 .sticky-timer {
   min-height: 0;
 }
@@ -846,11 +833,6 @@ onUnmounted(() => {
 
 .sticky-task:last-child {
   border-bottom: 1px solid var(--color-border-subtle);
-}
-
-.sticky-task:hover {
-  background: color-mix(in srgb, var(--color-bg-elevated) 90%, var(--color-accent-soft));
-  border-color: var(--color-border-default);
 }
 
 .sticky-task--done .sticky-task__title {
@@ -989,21 +971,6 @@ onUnmounted(() => {
   box-shadow: none;
 }
 
-.sticky-detail__close {
-  gap: 4px;
-  min-width: 0;
-  flex-shrink: 1;
-  width: auto;
-  min-height: 34px;
-  padding: 0 8px;
-  border: 1px solid var(--color-border-default);
-  border-radius: var(--radius-sm);
-  color: var(--color-text-secondary);
-  font-size: var(--text-sm);
-  font-weight: 600;
-  cursor: pointer;
-}
-
 .sticky-detail__title {
   margin: 0 0 8px;
   overflow-wrap: anywhere;
@@ -1027,48 +994,14 @@ onUnmounted(() => {
   margin-bottom: 18px;
 }
 
-.sticky-detail__complete {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+.sticky-detail__actions .btn {
   min-height: 34px;
-  padding: 5px 10px;
-  border: 1px solid color-mix(in srgb, var(--color-accent) 32%, transparent);
-  border-radius: var(--radius-sm);
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
-  cursor: pointer;
-}
-
-.sticky-detail__complete:hover {
-  background: color-mix(in srgb, var(--color-accent) 22%, transparent);
 }
 
 .sticky-detail__complete[aria-pressed="true"] {
   color: var(--color-success);
   background: var(--color-success-soft);
   border-color: color-mix(in srgb, var(--color-success) 30%, transparent);
-}
-
-.sticky-detail__status,
-.sticky-detail__edit-main {
-  min-height: 34px;
-  padding: 5px 9px;
-  border: 1px solid var(--color-border-default);
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-secondary);
-  font-size: var(--text-sm);
-  cursor: pointer;
-}
-
-.sticky-detail__status:hover,
-.sticky-detail__status:focus-visible,
-.sticky-detail__edit-main:hover,
-.sticky-detail__edit-main:focus-visible {
-  color: var(--color-accent);
-  border-color: var(--color-accent);
-  background: var(--color-accent-soft);
 }
 
 .sticky-feedback {
