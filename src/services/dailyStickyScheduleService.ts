@@ -1,4 +1,4 @@
-import { DEFAULT_SETTINGS, type DailyStickySettings, type DailyStickySection } from '../types/settings';
+import { DEFAULT_SETTINGS, STICKY_SECTION_LABELS, type DailyStickySettings } from '../types/settings';
 import type { StickyNoteSource } from '../types/stickyNote';
 import { toggleSidebarFilter } from './filterUtils';
 import { getTaskDateRules } from './searchService';
@@ -16,15 +16,6 @@ interface ScheduleApi {
 	removeSchedule(code: string): void;
 	onScheduleTrigger?: (callback: (action: { code: string }) => void) => void;
 }
-
-const sectionLabels: Record<DailyStickySection, string> = {
-	today: '今天',
-	week: '最近7天',
-	overdue: '已过期',
-	inbox: '收集箱',
-	done: '已完成',
-	archived: '已归档',
-};
 
 const getScheduleApi = (): ScheduleApi | null => {
 	const utools = window.utools;
@@ -91,7 +82,7 @@ export const openScheduledSticky = (
 	const { dailySticky, defaultView } = settingsService.getSettings();
 	if (code !== DAILY_STICKY_SCHEDULE_CODE || !dailySticky.enabled) return false;
 	const source = stickyNoteService.buildSourceFromCurrent({
-		title: sectionLabels[dailySticky.section],
+		title: STICKY_SECTION_LABELS[dailySticky.section],
 		view: defaultView,
 		section: dailySticky.section,
 		filter: toggleSidebarFilter({}, dailySticky.section, getTaskDateRules()),

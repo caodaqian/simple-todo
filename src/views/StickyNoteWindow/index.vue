@@ -13,7 +13,8 @@ import { buildStickyTaskGroups } from '../../services/stickyViewProjection';
 import { getOrderedChildren } from '../../services/taskOrderService';
 import { taskService } from '../../services/taskService';
 import { getTaskPath, MAX_TASK_LEVEL } from '../../services/taskHierarchy';
-import type { StickyNoteSource } from '../../types/stickyNote';
+import { STICKY_WINDOW_COMMAND, STICKY_WINDOW_STATE, type StickyNoteSource, type StickyWindowCommand, type StickyWindowState } from '../../types/stickyNote';
+import StickyViewPicker from './StickyViewPicker.vue';
 import type { Task, TaskPriority, TaskStatus } from '../../types/task';
 import { getTaskEnd, getTaskStart } from '../../types/task';
 
@@ -53,6 +54,17 @@ const readInitSource = (): StickyNoteSource | null => {
 };
 
 const source = ref(readInitSource() ?? stickyNoteService.getSource());
+const nativeState = ref<StickyWindowState>({ pinned: true, collapsed: false });
+const isChildWindow = computed(() => !!window.utools?.sendToParent && window.utools.getWindowType?.() === 'browser');
+const requestWindowAction = (command: StickyWindowCommand): void => {
+  if (isChildWindow.value) window.utools?.sendToParent?.(STICKY_WINDOW_COMMAND, command);
+};
+const handleWindowState = (event: Event): void => {
+  const state: unknown = (event as CustomEvent<unknown>).detail;
+  if (isRecord(state) && typeof state.pinned === 'boolean' && typeof state.collapsed === 'boolean') {
+    nativeState.value = { pinned: state.pinned, collapsed: state.collapsed };
+  }
+};
 const tasks = ref<Task[]>([]);
 const detailPath = ref<string[]>([]);
 const subtaskDraft = ref('');
@@ -75,7 +87,6 @@ const visibleGroups = computed(() => {
 const totalCount = computed(() => visibleGroups.value.reduce((sum, group) => sum + group.tasks.length, 0));
 const activeDetailTask = computed(() => tasks.value.find((task) => task.id === detailPath.value.at(-1)) ?? null);
 const detailBreadcrumb = computed(() => activeDetailTask.value ? getTaskPath(activeDetailTask.value.id, tasks.value) : []);
-const canOpenMainEditor = computed(() => !!window.utools?.sendToParent && window.utools.getWindowType?.() === 'browser');
 const activeDetailChildren = computed(() => activeDetailTask.value
   ? getOrderedChildren(activeDetailTask.value.id, tasks.value)
   : []);
@@ -107,15 +118,18 @@ const priorityLabels: Record<TaskPriority, string> = {
   urgent: '紧急',
 };
 
-const viewLabel = computed(() => {
-  const map = { list: '列表', kanban: '看板', eisenhower: '四象限', calendar: '日历' } as const;
-  return map[source.value.view];
-});
-
 const load = (): void => {
   if (subtaskDragActive.value) return;
-  source.value = readInitSource() ?? stickyNoteService.getSource();
   tasks.value = taskService.getAll();
+};
+
+const changeView = (nextSource: StickyNoteSource): void => {
+  source.value = stickyNoteService.saveSource(nextSource);
+  try {
+    window.sessionStorage.setItem(STICKY_INIT_KEY, JSON.stringify({ type: 'sticky-note', source: nextSource }));
+  } catch {
+    // The active view remains usable when session storage is unavailable.
+  }
 };
 
 const applyStickyInit = (payload: unknown): void => {
@@ -209,7 +223,7 @@ const addDetailSubtask = (): void => {
 
 const openInMainEditor = (): void => {
   const task = activeDetailTask.value;
-  if (!task || !canOpenMainEditor.value) return;
+  if (!task || !isChildWindow.value) return;
   window.utools?.sendToParent?.('jianyue:open-task', task.id);
 };
 
@@ -289,6 +303,8 @@ onMounted(() => {
   load();
   window.addEventListener(STICKY_INIT_EVENT, handleStickyInit);
   window.addEventListener(STICKY_SOURCE_UPDATED_EVENT, handleStickyInit);
+  window.addEventListener(STICKY_WINDOW_STATE, handleWindowState);
+  requestWindowAction('get-state');
   window.addEventListener('keydown', handleStickyKeydown, true);
   refreshTimer = window.setInterval(load, 2_000);
 });
@@ -296,6 +312,7 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener(STICKY_INIT_EVENT, handleStickyInit);
   window.removeEventListener(STICKY_SOURCE_UPDATED_EVENT, handleStickyInit);
+  window.removeEventListener(STICKY_WINDOW_STATE, handleWindowState);
   window.removeEventListener('keydown', handleStickyKeydown, true);
   if (refreshTimer !== null) window.clearInterval(refreshTimer);
   if (completionTimer !== null) window.clearTimeout(completionTimer);
@@ -303,30 +320,37 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="sticky-window">
+  <section class="sticky-window" :class="{ 'is-collapsed': nativeState.collapsed }">
     <header class="sticky-header">
-      <div v-if="!activeDetailTask" class="sticky-header__title">
-        <AppIcon name="pin" :size="16" />
-        <div class="sticky-title-wrap">
-          <strong>{{ source.title }}</strong>
-          <span>{{ viewLabel }} · {{ totalCount }} 项</span>
-        </div>
-      </div>
+      <strong v-if="nativeState.collapsed" class="sticky-folded-title">{{ activeDetailTask?.title ?? source.title }}</strong>
+      <StickyViewPicker v-else-if="!activeDetailTask" :source="source" :count="totalCount" @change="changeView" />
       <button v-else ref="detailBackRef" type="button" class="sticky-detail__close" aria-label="返回"
         @click="closeDetail">
         <AppIcon name="chevronLeft" :size="17" />
         <span>{{ detailPath.length > 1 ? '返回任务' : `返回${source.title}` }}</span>
       </button>
-      <button type="button" class="sticky-close" title="关闭便签" aria-label="关闭便签" @click="closeWindow">
-        <AppIcon name="x" :size="16" />
-      </button>
+      <div class="sticky-window-actions">
+        <template v-if="isChildWindow">
+          <button type="button" class="sticky-close" :aria-pressed="nativeState.pinned"
+            :title="nativeState.pinned ? '取消置顶' : '置顶便签'" :aria-label="nativeState.pinned ? '取消置顶' : '置顶便签'"
+            @click="requestWindowAction('toggle-pin')"><AppIcon :name="nativeState.pinned ? 'pin' : 'pinOff'" :size="16" /></button>
+          <button type="button" class="sticky-close" :aria-expanded="!nativeState.collapsed"
+            :title="nativeState.collapsed ? '展开便签' : '折叠便签'" :aria-label="nativeState.collapsed ? '展开便签' : '折叠便签'"
+            @click="requestWindowAction('toggle-collapse')"><AppIcon :name="nativeState.collapsed ? 'chevronDown' : 'chevronUp'" :size="16" /></button>
+          <button type="button" class="sticky-close" title="最小化便签" aria-label="最小化便签"
+            @click="requestWindowAction('minimize')"><AppIcon name="minus" :size="16" /></button>
+        </template>
+        <button type="button" class="sticky-close" title="关闭便签" aria-label="关闭便签" @click="closeWindow">
+          <AppIcon name="x" :size="16" />
+        </button>
+      </div>
     </header>
 
-    <div class="sticky-timer">
+    <div v-show="!nativeState.collapsed" class="sticky-timer">
       <PomodoroStatusPill />
     </div>
 
-    <main ref="listBodyRef" v-show="!activeDetailTask" class="sticky-body">
+    <main ref="listBodyRef" v-show="!activeDetailTask && !nativeState.collapsed" class="sticky-body">
       <div v-if="totalCount === 0" class="sticky-empty">{{ source.title }}没有任务</div>
       <section v-for="group in visibleGroups" v-else :key="group.key" class="sticky-group">
         <div v-if="source.view !== 'list' || visibleGroups.length > 1" class="sticky-group__header">
@@ -364,7 +388,7 @@ onUnmounted(() => {
       </section>
     </main>
 
-    <main v-if="activeDetailTask" class="sticky-detail" aria-label="任务详情">
+    <main v-if="activeDetailTask" v-show="!nativeState.collapsed" class="sticky-detail" aria-label="任务详情">
       <nav class="sticky-detail__breadcrumb" aria-label="任务层级">
         <template v-for="(ancestor, index) in detailBreadcrumb" :key="ancestor.id">
           <span v-if="index > 0" aria-hidden="true">›</span>
@@ -385,7 +409,7 @@ onUnmounted(() => {
         <span v-for="tag in activeDetailTask.tags" :key="tag" class="tag-chip">{{ tag }}</span>
       </div>
       <div class="sticky-detail__actions">
-        <button v-if="canOpenMainEditor" type="button" class="sticky-detail__edit-main" @click="openInMainEditor">在主界面编辑</button>
+        <button v-if="isChildWindow" type="button" class="sticky-detail__edit-main" @click="openInMainEditor">在主界面编辑</button>
         <button type="button" class="sticky-detail__complete" :aria-pressed="activeDetailTask.status === 'done'"
           @click="toggleDone(activeDetailTask)">
           <AppIcon :name="activeDetailTask.status === 'done' ? 'checkCircle2' : 'circle'" :size="17" />
@@ -437,12 +461,12 @@ onUnmounted(() => {
         <p v-if="hierarchyNotice" class="sticky-hierarchy-notice" role="status">{{ hierarchyNotice }}</p>
       </section>
     </main>
-    <div v-if="recentCompletion" class="sticky-feedback" role="status">
+    <div v-if="recentCompletion && !nativeState.collapsed" class="sticky-feedback" role="status">
       <span>已完成：{{ recentCompletion.title }}</span>
       <button v-if="recentCompletion.undoable" type="button"
         :aria-label="`撤销完成 ${recentCompletion.title}`" @click="undoCompletion">撤销</button>
     </div>
-    <TaskCompletionBlockedModal v-if="blockedInfo" :info="blockedInfo" @cancel="dismissBlockedModal"
+    <TaskCompletionBlockedModal v-if="blockedInfo && !nativeState.collapsed" :info="blockedInfo" @cancel="dismissBlockedModal"
       @view-children="handleViewBlockedChildren" />
   </section>
 </template>
@@ -514,30 +538,24 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 
-.sticky-header__title {
+.sticky-window-actions {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
-  min-width: 0;
-  gap: var(--space-2);
-  color: var(--color-accent);
+  gap: 3px;
 }
 
-.sticky-title-wrap {
-  display: flex;
-  flex-direction: column;
+.sticky-folded-title,
+.sticky-detail__close span {
   min-width: 0;
-}
-
-.sticky-title-wrap strong,
-.sticky-title-wrap span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.sticky-title-wrap span {
-  font-size: var(--text-xs);
-  color: var(--color-text-secondary);
+.sticky-window-actions [aria-pressed="true"] {
+  color: var(--color-accent);
+  background: var(--color-accent-soft);
 }
 
 .sticky-close {
@@ -749,7 +767,6 @@ onUnmounted(() => {
     padding: 6px var(--space-2);
   }
 
-  .sticky-title-wrap span,
   .sticky-timer,
   .sticky-group__header,
   .sticky-task__meta {
@@ -788,17 +805,11 @@ onUnmounted(() => {
   background: var(--color-bg-base);
 }
 
-.sticky-header__title {
-  color: var(--color-text-primary);
-}
-
-.sticky-header__title :deep(svg) {
-  color: var(--color-accent);
-}
-
-.sticky-title-wrap strong {
-  font-size: var(--text-lg);
-  font-weight: 600;
+.is-collapsed .sticky-header {
+  height: 100%;
+  min-height: 0;
+  padding: 4px 8px;
+  border-bottom: 0;
 }
 
 .sticky-timer {
@@ -980,6 +991,8 @@ onUnmounted(() => {
 
 .sticky-detail__close {
   gap: 4px;
+  min-width: 0;
+  flex-shrink: 1;
   width: auto;
   min-height: 34px;
   padding: 0 8px;

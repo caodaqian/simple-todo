@@ -375,7 +375,7 @@
 			}
 		},
 		"todo_bulk_update": {
-			"description": "批量更新最多 100 个任务的状态、优先级、分组或归档状态。批量完成会检查未完成后代；归档会覆盖全部后代。重复任务完成后复制其子树。",
+			"description": "批量更新最多 100 个任务 ID（重复 ID 只处理一次）。批量完成先处理子任务；有未完成后代的任务返回在 blocked 中，不更新其字段。归档仅从成功更新的目标向后代传播。重复任务完成后复制其子树。",
 			"inputSchema": {
 				"type": "object",
 				"additionalProperties": false,
@@ -421,7 +421,7 @@
 			}
 		},
 		"todo_get_overview": {
-			"description": "获取未归档任务的总览、状态/优先级分布、逾期、今日到期及标签和分组统计；group 可省略。",
+			"description": "获取未归档任务的总览、状态/优先级分布、跨日逾期、今日到期及标签和分组统计；省略 group 统计全部，空字符串只统计未分组任务。",
 			"inputSchema": {
 				"type": "object",
 				"additionalProperties": false,
@@ -682,7 +682,7 @@
 			}
 		},
 		"todo_apply_template": {
-			"description": "从模板构建一个任务及最多两层子任务。template_id 必填；description、priority、tags、group 和 child_tasks 可覆盖模板内容；child_tasks 整体替换模板步骤。日期和提醒只作用于本次创建。",
+			"description": "从模板构建一个任务及最多两层子任务。template_id 必填；description、priority、tags、group 和 child_tasks 可覆盖模板内容；child_tasks 整体替换模板步骤。不传日期时继承模板已有的固定或相对日期规则；传入的日期和提醒只覆盖本次创建。",
 			"inputSchema": {
 				"type": "object",
 				"additionalProperties": false,
@@ -781,11 +781,11 @@
 					},
 					"due_start": {
 						"type": "string",
-						"description": "可选。计划开始；all_day=true 时 YYYY-MM-DD，否则 ISO 8601；省略表示不设置时间。单点任务只需 due_end；与 due_end 同时存在时自动按时间升序归一化。"
+						"description": "可选。计划开始；all_day=true 时 YYYY-MM-DD，否则 ISO 8601。单点任务只需 due_end；与 due_end 同时存在时自动按时间升序归一化。"
 					},
 					"due_end": {
 						"type": "string",
-						"description": "可选。计划结束（截止时间）；格式与 due_start 相同；早于 due_start 时自动交换；省略表示不设置。"
+						"description": "可选。计划结束（截止时间）；格式与 due_start 相同；早于 due_start 时自动交换。全天任务截止到当地结束日的最后一毫秒。"
 					},
 					"all_day": {
 						"type": "boolean",

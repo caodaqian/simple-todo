@@ -1,18 +1,9 @@
-import type { StickyNoteSource } from '../types/stickyNote';
+import { STICKY_WINDOW_STATE, type StickyNoteSource, type StickyWindowState } from '../types/stickyNote';
 import { settingsService } from './settingsService';
 import { stickyNoteService } from './stickyNoteService';
-import { windowPreferenceService } from './windowPreferenceService';
+import { windowPreferenceService, type StickyWindowBounds } from './windowPreferenceService';
 
-interface BrowserWindowLike {
-	id?: number;
-	show?: () => void;
-	close?: () => void;
-	isDestroyed?: () => boolean;
-	setSize?: (width: number, height: number) => void;
-	setPosition?: (x: number, y: number) => void;
-	setAlwaysOnTop?: (flag: boolean, level?: string) => void;
-	webContents?: { send?: (channel: string, ...args: unknown[]) => void };
-}
+type StickyWindow = BrowserWindow.WindowInstance;
 
 interface StickyWindowInitPayload {
 	type: 'sticky-note';
@@ -22,19 +13,13 @@ interface StickyWindowInitPayload {
 	createdAt: number;
 }
 
-interface UtoolsWindowLike {
-	createBrowserWindow?: (url: string, options?: Record<string, unknown>, callback?: () => void) => BrowserWindowLike;
-	hideMainWindow?: (isRestorePreWindow?: boolean) => boolean;
-	getCursorScreenPoint?: () => { x: number; y: number };
-	getDisplayNearestPoint?: (point: { x: number; y: number }) => { bounds: { x: number; y: number; width: number; height: number } };
-	getPrimaryDisplay?: () => { bounds: { x: number; y: number; width: number; height: number } };
-}
-
 export type StickyWindowOpenResult = { ok: true } | { ok: false; reason: 'utools-unavailable' | 'create-failed' };
 
-let stickyWindow: BrowserWindowLike | null = null;
+let stickyWindow: StickyWindow | null = null;
 let stickyWindowReady = false;
 let pendingInitPayload: StickyWindowInitPayload | null = null;
+let expandedBounds: { size: [number, number]; minimum: [number, number] } | null = null;
+let pinned = true;
 
 const getStickyUrl = (): string => {
 	return 'sticky.html';
@@ -60,26 +45,15 @@ const createInitPayload = (source: StickyNoteSource): StickyWindowInitPayload =>
 	createdAt: Date.now(),
 });
 
-const showStickyWindow = (win: BrowserWindowLike | null): void => {
+const showStickyWindow = (win: StickyWindow | null): void => {
 	try {
 		win?.show?.();
-		win?.setAlwaysOnTop?.(true);
 	} catch {
 		// Showing the window is best effort; creation failure is handled by caller.
 	}
 };
 
-const resizeStickyWindow = (win: BrowserWindowLike | null, utools?: UtoolsWindowLike): void => {
-	try {
-		const bounds = windowPreferenceService.resolveStickyWindowBounds(settingsService.getSettings(), utools);
-		win?.setSize?.(bounds.width, bounds.height);
-		win?.setPosition?.(bounds.x, bounds.y);
-	} catch {
-		// Resizing reused windows is best effort.
-	}
-};
-
-const canReuseWindow = (win: BrowserWindowLike | null): win is BrowserWindowLike => {
+const canReuseWindow = (win: StickyWindow | null): win is StickyWindow => {
 	if (!win) return false;
 	try {
 		return win.isDestroyed ? !win.isDestroyed() : true;
@@ -88,14 +62,86 @@ const canReuseWindow = (win: BrowserWindowLike | null): win is BrowserWindowLike
 	}
 };
 
+const sendWindowState = (win: StickyWindow): void => {
+	const state: StickyWindowState = { pinned, collapsed: expandedBounds !== null };
+	win.webContents.send(STICKY_WINDOW_STATE, state);
+};
+
+const restoreExpandedSize = (win: StickyWindow): void => {
+	if (!expandedBounds) return;
+	win.setResizable(true);
+	win.setMinimumSize(...expandedBounds.minimum);
+	win.setSize(...expandedBounds.size);
+	expandedBounds = null;
+};
+
+const toggleCollapsed = (win: StickyWindow): void => {
+	if (expandedBounds) {
+		restoreExpandedSize(win);
+		return;
+	}
+	const size = win.getSize();
+	const minimum = win.getMinimumSize();
+	// Shrink the native hit area, not just the page inside the window.
+	const width = Math.min(size[0], 300);
+	expandedBounds = { size, minimum };
+	try {
+		win.setMinimumSize(width, 42);
+		win.setSize(width, 42);
+		win.setResizable(false);
+	} catch (error) {
+		restoreExpandedSize(win);
+		console.warn('便签折叠失败，已恢复窗口尺寸', error);
+	}
+};
+
+export const handleStickyWindowCommand = (event: Event): void => {
+	const win = stickyWindow;
+	if (!canReuseWindow(win)) return;
+	switch ((event as CustomEvent<unknown>).detail) {
+		case 'minimize':
+			win.minimize();
+			return;
+		case 'toggle-pin':
+			win.setAlwaysOnTop(!win.isAlwaysOnTop());
+			break;
+		case 'toggle-collapse':
+			toggleCollapsed(win);
+			break;
+		case 'get-state':
+			break;
+		default:
+			return;
+	}
+	pinned = win.isAlwaysOnTop();
+	sendWindowState(win);
+};
+
+const prepareReusedWindow = (win: StickyWindow, bounds: StickyWindowBounds): void => {
+	try {
+		if (win.isMinimized?.()) win.restore();
+		if (expandedBounds) {
+			restoreExpandedSize(win);
+			sendWindowState(win);
+		}
+		win.setMinimumSize?.(bounds.minWidth, bounds.minHeight);
+		win.setSize?.(bounds.width, bounds.height);
+		win.setPosition?.(bounds.x, bounds.y);
+	} catch (error) {
+		// A geometry error does not invalidate an otherwise reusable window.
+		console.warn('便签窗口尺寸或位置未更新', error);
+	}
+};
+
 export const openStickyNoteWindow = (source: StickyNoteSource): StickyWindowOpenResult => {
 	const nextSource = stickyNoteService.saveSource({ ...source, updatedAt: Date.now() });
-	const utools = (window as Window & { utools?: UtoolsWindowLike }).utools;
+	const utools = window.utools;
 	const payload = createInitPayload(nextSource);
+	const bounds = windowPreferenceService.resolveStickyWindowBounds(settingsService.getSettings(), utools);
 
 	if (canReuseWindow(stickyWindow)) {
+		prepareReusedWindow(stickyWindow, bounds);
 		try {
-			resizeStickyWindow(stickyWindow, utools);
 			if (!stickyWindowReady) {
 				pendingInitPayload = payload;
 				return { ok: true };
@@ -115,10 +161,10 @@ export const openStickyNoteWindow = (source: StickyNoteSource): StickyWindowOpen
 		return { ok: false, reason: 'utools-unavailable' };
 	}
 
-	const bounds = windowPreferenceService.resolveStickyWindowBounds(settingsService.getSettings(), utools);
+	expandedBounds = null;
 	stickyWindowReady = false;
 	pendingInitPayload = payload;
-	let win: BrowserWindowLike | null = null;
+	let win: StickyWindow | null = null;
 	let loaded = false;
 	let initSent = false;
 	const sendInit = (): void => {
@@ -150,9 +196,10 @@ export const openStickyNoteWindow = (source: StickyNoteSource): StickyWindowOpen
 			minHeight: bounds.minHeight,
 			frame: false,
 			closable: true,
+			minimizable: true,
 			resizable: true,
-			alwaysOnTop: true,
-			skipTaskbar: true,
+			alwaysOnTop: pinned,
+			skipTaskbar: false,
 			autoHideMenuBar: true,
 			backgroundColor: '#00000000',
 			transparent: true,

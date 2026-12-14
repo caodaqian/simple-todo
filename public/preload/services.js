@@ -8,7 +8,6 @@ try {
 }
 const {
   STORAGE_KEY,
-  TEMPLATES_STORAGE_KEY,
   readTasksFromDb: readTasksFromDbPure,
   writeTasksToDb: writeTasksToDbPure,
   createTaskHandler,
@@ -32,96 +31,16 @@ const {
 const { fetchPageTitle } = require('./linkTitle')
 const { createWebhookCredentialStore } = require('./webhookCredentials')
 const webhookClient = require('./webhookClient')
+const { createToolStorage } = require('./toolStorage')
+const { validateToolArguments } = require('./toolArguments')
 
 const webhookCredentialStore = createWebhookCredentialStore(window.utools && window.utools.dbCryptoStorage)
 
 // ── 原生 db 文档适配 ──────────────────────────────────────────────────
 // 任务与模板一实体一文档，避免 dbStorage 单个数组文档的大小和同步冲突问题。
-const DOCUMENT_COLLECTIONS = {
-  [STORAGE_KEY]: { prefix: 'jianyue/task/' },
-  [TEMPLATES_STORAGE_KEY]: { prefix: 'jianyue/template/' },
-}
-
-function nativeDb() {
-  const candidate = window.utools && window.utools.db
-  return candidate && typeof candidate.get === 'function' && typeof candidate.put === 'function' && typeof candidate.remove === 'function' && typeof candidate.allDocs === 'function'
-    ? candidate
-    : null
-}
-
-function nativeDocuments(store, prefix) {
-  const documents = store.allDocs(prefix)
-  return Array.isArray(documents) ? documents.filter(function (document) { return document && typeof document._id === 'string' && document._id.indexOf(prefix) === 0 }) : []
-}
-
-function ensureNativeMigration(store, storage, key, collection) {
-  const existing = nativeDocuments(store, collection.prefix)
-  if (existing.length) return existing
-  const raw = storage.getItem(key)
-  if (typeof raw !== 'string') return existing
-  let legacy
-  try { legacy = JSON.parse(raw) } catch { return existing }
-  if (!Array.isArray(legacy)) return existing
-  legacy.forEach(function (entity) {
-    if (!entity || typeof entity.id !== 'string' || !entity.id) return
-    const result = store.put({ _id: collection.prefix + entity.id, data: entity })
-    if (!result || result.ok !== true) throw new Error('迁移数据失败: ' + (result && (result.message || result.name) || 'unknown'))
-  })
-  if (typeof storage.removeItem === 'function') storage.removeItem(key)
-  return nativeDocuments(store, collection.prefix)
-}
-
-function readNativeCollection(store, storage, key, collection) {
-  return ensureNativeMigration(store, storage, key, collection).map(function (document) { return document.data }).filter(function (entity) {
-    return entity && typeof entity.id === 'string'
-  })
-}
-
-function writeNativeCollection(store, storage, key, collection, value) {
-  let entities
-  try { entities = JSON.parse(value) } catch { throw new Error('写入数据失败：JSON 格式无效') }
-  if (!Array.isArray(entities)) throw new Error('写入数据失败：必须为数组')
-  const existing = new Map(nativeDocuments(store, collection.prefix).map(function (document) { return [document._id, document] }))
-  const expectedIds = new Set()
-  entities.forEach(function (entity) {
-    if (!entity || typeof entity.id !== 'string' || !entity.id) throw new Error('写入数据失败：实体缺少 id')
-    const id = collection.prefix + entity.id
-    expectedIds.add(id)
-    const current = existing.get(id)
-    if (current && JSON.stringify(current.data) === JSON.stringify(entity)) return
-    const result = store.put(Object.assign({ _id: id, data: entity }, current && current._rev ? { _rev: current._rev } : {}))
-    if (!result || result.ok !== true) throw new Error('写入数据失败: ' + (result && (result.message || result.name) || 'unknown'))
-  })
-  existing.forEach(function (document, id) {
-    if (expectedIds.has(id)) return
-    const result = store.remove({ _id: document._id, _rev: document._rev })
-    if (!result || result.ok !== true) throw new Error('删除数据失败: ' + (result && (result.message || result.name) || 'unknown'))
-  })
-  if (typeof storage.removeItem === 'function') storage.removeItem(key)
-}
-
 function db() {
-  const storage = window.utools.dbStorage
-  const store = nativeDb()
-  return {
-    getItem(key) {
-      const collection = DOCUMENT_COLLECTIONS[key]
-      return store && collection ? JSON.stringify(readNativeCollection(store, storage, key, collection)) : storage.getItem(key)
-    },
-    setItem(key, value) {
-      const collection = DOCUMENT_COLLECTIONS[key]
-      if (store && collection) writeNativeCollection(store, storage, key, collection, value)
-      else storage.setItem(key, value)
-    },
-  }
-}
-
-function readTasksFromDb() {
-  return readTasksFromDbPure(db())
-}
-
-function writeTasksToDb(tasks) {
-  return writeTasksToDbPure(db(), tasks)
+  const { dbStorage, db: store } = window.utools
+  return createToolStorage(dbStorage, store)
 }
 
 // Notify renderer that task store changed so it can refresh.
@@ -146,6 +65,9 @@ function notifyTemplatesChanged() {
 }
 
 if (ipcRenderer) {
+  ipcRenderer.on('jianyue:sticky-window-command', function (_event, command) {
+    window.dispatchEvent(new CustomEvent('jianyue:sticky-window-command', { detail: command }))
+  })
   ipcRenderer.on('jianyue:tasks-changed', function () {
     notifyTasksChanged()
   })
@@ -153,16 +75,6 @@ if (ipcRenderer) {
     if (typeof taskId !== 'string' || !taskId) return
     window.dispatchEvent(new CustomEvent('jianyue:open-task', { detail: taskId }))
   })
-}
-
-// Wrap a write-tool so it notifies the renderer on success.
-function withNotify(handler, notifyChanged) {
-  return async function (params) {
-    const result = handler(db(), params)
-    const notifier = notifyChanged || notifyTasksChanged
-    notifier()
-    return result
-  }
 }
 
 // ── window.services (file/node capabilities) ─────────────────────────
@@ -219,7 +131,7 @@ window.services = {
   },
   // 导出所有任务为 JSON 文件
   exportTasks() {
-    const tasks = readTasksFromDb()
+    const tasks = readTasksFromDbPure(db())
     const filePath = path.join(window.utools.getPath('downloads'), 'jianyue-tasks-' + Date.now() + '.json')
     fs.writeFileSync(filePath, JSON.stringify(tasks, null, 2), { encoding: 'utf-8' })
     return { filePath, count: tasks.length }
@@ -231,7 +143,8 @@ window.services = {
     if (!Array.isArray(imported)) {
       throw new Error('导入文件格式错误：期望 JSON 数组')
     }
-    const existing = readTasksFromDb()
+    const storage = db()
+    const existing = readTasksFromDbPure(storage)
     const existingIds = new Set(existing.map(function (t) { return t.id }))
     let added = 0
     for (const item of imported) {
@@ -241,7 +154,7 @@ window.services = {
         added++
       }
     }
-    writeTasksToDb(existing)
+    writeTasksToDbPure(storage, existing)
     notifyTasksChanged()
     return { added, total: existing.length }
   },
@@ -250,42 +163,29 @@ window.services = {
 
 // ── MCP Tool Registration ─────────────────────────────────────────────
 // Must be at top level, NOT inside onPluginEnter (AI Agent calls don't trigger onPluginEnter).
-window.utools.registerTool('todo_create_task', withNotify(createTaskHandler))
-window.utools.registerTool('todo_update_task', withNotify(updateTaskHandler))
-window.utools.registerTool('todo_delete_task', withNotify(deleteTaskHandler))
-window.utools.registerTool('todo_search_tasks', async function (params) {
-  return searchTasksHandler(db(), params)
-})
-window.utools.registerTool('todo_get_task', async function (params) {
-  return getTaskHandler(db(), params)
-})
-window.utools.registerTool('todo_get_overview', async function (params) {
-  return taskOverviewHandler(db(), params)
-})
-window.utools.registerTool('todo_bulk_update', withNotify(bulkUpdateHandler))
-window.utools.registerTool('todo_get_review', async function () {
-  return getReviewHandler(db())
-})
-window.utools.registerTool('todo_suggest_organization', async function (params) {
-  return suggestOrganizationHandler(db(), params)
-})
-window.utools.registerTool('todo_create_template', withNotify(function (params) {
-  return createTemplateHandler(db(), params)
-}, notifyTemplatesChanged))
-window.utools.registerTool('todo_list_templates', async function () {
-  return listTemplatesHandler(db())
-})
-window.utools.registerTool('todo_update_template', withNotify(function (params) {
-  return updateTemplateHandler(db(), params)
-}, notifyTemplatesChanged))
-window.utools.registerTool('todo_delete_template', withNotify(function (params) {
-  return deleteTemplateHandler(db(), params)
-}, notifyTemplatesChanged))
-window.utools.registerTool('todo_apply_template', withNotify(function (params) {
-  return applyTemplateHandler(db(), params)
-}))
-window.utools.registerTool('todo_snooze_reminder', withNotify(snoozeReminderHandler))
-window.utools.registerTool('todo_acknowledge_reminder', withNotify(acknowledgeReminderHandler))
-window.utools.registerTool('todo_list_due_reminders', async function (params) {
-  return listDueRemindersHandler(db(), params)
-})
+function register(name, handler, notifyChanged) {
+  window.utools.registerTool(name, async function (params) {
+    const input = validateToolArguments(name, params)
+    const result = await handler(db(), input)
+    if (notifyChanged) notifyChanged()
+    return result
+  })
+}
+
+register('todo_create_task', createTaskHandler, notifyTasksChanged)
+register('todo_update_task', updateTaskHandler, notifyTasksChanged)
+register('todo_delete_task', deleteTaskHandler, notifyTasksChanged)
+register('todo_search_tasks', searchTasksHandler)
+register('todo_get_task', getTaskHandler)
+register('todo_get_overview', taskOverviewHandler)
+register('todo_bulk_update', bulkUpdateHandler, notifyTasksChanged)
+register('todo_get_review', getReviewHandler)
+register('todo_suggest_organization', suggestOrganizationHandler)
+register('todo_create_template', createTemplateHandler, notifyTemplatesChanged)
+register('todo_list_templates', listTemplatesHandler)
+register('todo_update_template', updateTemplateHandler, notifyTemplatesChanged)
+register('todo_delete_template', deleteTemplateHandler, notifyTemplatesChanged)
+register('todo_apply_template', applyTemplateHandler, notifyTasksChanged)
+register('todo_snooze_reminder', snoozeReminderHandler, notifyTasksChanged)
+register('todo_acknowledge_reminder', acknowledgeReminderHandler, notifyTasksChanged)
+register('todo_list_due_reminders', listDueRemindersHandler)

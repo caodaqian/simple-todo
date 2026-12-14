@@ -149,6 +149,43 @@ describe('MCP tool registration', () => {
 		expect(registered).toHaveLength(17);
 	});
 
+	it('passes MCP arguments through to template writes and applies dates and reminders to the new task', async () => {
+		const data = new Map<string, string>();
+		window.utools!.dbStorage = {
+			getItem: (key) => data.get(key), setItem: (key, value) => data.set(key, value),
+			removeItem: (key) => data.delete(key),
+		};
+		await import('./services.js');
+		const handlers = new Map(vi.mocked(window.utools!.registerTool).mock.calls);
+		const apply = (params: Record<string, unknown>) => handlers.get('todo_apply_template')!(params, {});
+		const id = 'tpl-regression';
+		data.set('jianyue.templates', JSON.stringify([{
+			id, name: 'Test Template', title: '默认标题', priority: 'high', reminderOffset: 30, children: ['核对'],
+		}]));
+
+		await expect(apply({})).rejects.toThrow('template_id 不能为空');
+		await expect(apply({ template_id: 'missing' })).rejects.toThrow('未找到模板');
+		const result = await apply({
+			template_id: id, title: '现场回归', group: '示例', tags: ['MCP', '数据'],
+			all_day: true, due_start: '2026-12-09', due_end: '2026-12-11', reminder_offset: 60,
+		});
+		const [parent, child] = JSON.parse(data.get('jianyue.tasks')!);
+		expect(result).toEqual({ task_id: parent.id, title: '现场回归' });
+		expect(parent).toMatchObject({
+			priority: 'high', group: '示例', tags: ['MCP', '数据'], allDay: true, reminderOffset: 60,
+			dueStart: new Date(2026, 11, 9).getTime(), dueEnd: new Date(2026, 11, 11, 23, 59, 59, 999).getTime(),
+		});
+		expect(child).toMatchObject({ parentTaskId: parent.id, title: '核对' });
+		await apply({ template_id: id, due_end: '2026-12-12', all_day: true });
+		expect(JSON.parse(data.get('jianyue.tasks')!)[2]).toMatchObject({ title: '默认标题', reminderOffset: 30 });
+
+		const created = await handlers.get('todo_create_template')!({ name: '草稿', title: '任务' }, {}) as { template_id: string };
+		await handlers.get('todo_update_template')!({ template_id: created.template_id, name: '定稿' }, {});
+		expect(JSON.parse(data.get('jianyue.templates')!)[1].name).toBe('定稿');
+		await handlers.get('todo_delete_template')!({ template_id: created.template_id }, {});
+		expect(JSON.parse(data.get('jianyue.templates')!)).toHaveLength(1);
+	});
+
 	it('writes each MCP task to an isolated native document', async () => {
 		const documents = new Map<string, UtoolsDbDocument>();
 		let revision = 0;

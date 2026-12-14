@@ -47,6 +47,9 @@ function navigateToApp(payload) {
 }
 
 if (ipcRenderer) {
+	ipcRenderer.on('jianyue:sticky-window-state', function (_event, state) {
+		safeDispatch('jianyue:sticky-window-state', state)
+	})
 	ipcRenderer.on('window', function (_event, payload) {
 		persistInit(payload, 'jianyue:sticky-window-init')
 		navigateToApp(payload)

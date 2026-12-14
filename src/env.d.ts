@@ -96,17 +96,7 @@ interface Window {
 		showNotification?(body: string, featureName?: string): void;
 		hideMainWindow?(isRestorePreWindow?: boolean): boolean;
 		showMainWindow?(): boolean;
-		createBrowserWindow?(url: string, options?: Record<string, unknown>, callback?: () => void): {
-			id?: number;
-			show?: () => void;
-			close?: () => void;
-			isDestroyed?: () => boolean;
-			setSize?: (width: number, height: number) => void;
-			setPosition?: (x: number, y: number) => void;
-			getBounds?: () => { x: number; y: number; width: number; height: number };
-			setAlwaysOnTop?: (flag: boolean, level?: string) => void;
-			webContents?: { send?: (channel: string, ...args: unknown[]) => void };
-		};
+		createBrowserWindow?(url: string, options?: Record<string, unknown>, callback?: () => void): BrowserWindow.WindowInstance;
 		setExpendHeight?(height: number): boolean;
 		sendToParent?(channel: string, ...args: unknown[]): void;
 		getWindowType?(): 'main' | 'detach' | 'browser';

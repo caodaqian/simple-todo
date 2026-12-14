@@ -1,5 +1,6 @@
 // Pure logic for MCP tool handlers, parameterized by a dbStorage adapter.
 // No `window`/`utools` access here — keeps it unit-testable.
+const { parseCollection, parseStoredArray } = require('./toolStorage');
 
 // 统一存储键定义。与 src/services/storageKeys.ts 中的 STORAGE_KEYS 保持一致；
 // toolHandlers.test.ts 断言四者字符串一致以防键名漂移。
@@ -15,14 +16,7 @@ const STORAGE_KEYS = {
 const STORAGE_KEY = STORAGE_KEYS.TASKS;
 
 function readTasksFromDb(dbStorage) {
-	try {
-		const raw = dbStorage.getItem(STORAGE_KEY);
-		if (typeof raw !== 'string') return [];
-		const parsed = JSON.parse(raw);
-		return Array.isArray(parsed) ? parsed : [];
-	} catch {
-		return [];
-	}
+	return parseCollection(dbStorage.getItem(STORAGE_KEY), STORAGE_KEY);
 }
 
 function writeTasksToDb(dbStorage, tasks) {
@@ -49,7 +43,7 @@ function hasOwn(value, key) {
 
 function omitOptionalNulls(params, fieldNames) {
 	const normalized = params && typeof params === 'object' && !Array.isArray(params)
-		? Object.assign({}, params)
+		? Object.assign(Object.create(null), params)
 		: {};
 	fieldNames.forEach(function (fieldName) {
 		if (normalized[fieldName] === null) delete normalized[fieldName];
@@ -69,14 +63,15 @@ function getDirectChildren(tasks, parentTaskId) {
 	return tasks.filter(function (t) { return t.parentTaskId === parentTaskId });
 }
 
-function getTaskPath(tasks, taskId) {
+function getTaskPath(tasks, taskId, byId) {
+	const lookup = byId ? id => byId.get(id) : id => findTaskById(tasks, id);
 	const path = [];
-	const visited = {};
-	let current = findTaskById(tasks, taskId);
-	while (current && !visited[current.id]) {
-		visited[current.id] = true;
+	const visited = new Set();
+	let current = lookup(taskId);
+	while (current && !visited.has(current.id)) {
+		visited.add(current.id);
 		path.unshift(current);
-		current = current.parentTaskId ? findTaskById(tasks, current.parentTaskId) : null;
+		current = current.parentTaskId ? lookup(current.parentTaskId) : null;
 	}
 	return path;
 }
@@ -104,9 +99,11 @@ function getSubtreeIds(tasks, taskId) {
 function appendRepeatedSubtree(tasks, source, next, now) {
 	const descendants = getDescendantIds(tasks, source.id);
 	const originals = tasks.filter(function (task) { return descendants.has(task.id); });
-	const idMap = { [source.id]: next.id };
+	const idMap = Object.create(null);
+	idMap[source.id] = next.id;
 	for (const original of originals) idMap[original.id] = generateId();
-	const shift = (getTaskDeadline(next) || now) - (getTaskDeadline(source) || now);
+	const shift = (getTaskDeadline(next) ?? now) - (getTaskDeadline(source) ?? now);
+	const dayShift = localDayNumber(getTaskDeadline(next) ?? now) - localDayNumber(getTaskDeadline(source) ?? now);
 	const mapOrder = function (task) {
 		return Array.isArray(task.childOrder) ? task.childOrder.map(function (id) { return idMap[id]; }).filter(Boolean) : undefined;
 	};
@@ -120,9 +117,10 @@ function appendRepeatedSubtree(tasks, source, next, now) {
 		});
 		const childOrder = mapOrder(original);
 		if (childOrder) cloned.childOrder = childOrder;
-		if (original.dueDate !== undefined) cloned.dueDate = original.dueDate + shift;
-		if (original.dueStart !== undefined) cloned.dueStart = original.dueStart + shift;
-		if (original.dueEnd !== undefined) cloned.dueEnd = original.dueEnd + shift;
+		for (const key of ['dueDate', 'dueStart', 'dueEnd']) {
+			if (original[key] === undefined) continue;
+			cloned[key] = original.allDay ? shiftLocalDays(original[key], dayShift) : original[key] + shift;
+		}
 		delete cloned.completedAt;
 		delete cloned.remindedAt;
 		delete cloned.snoozedUntil;
@@ -134,10 +132,10 @@ function appendRepeatedSubtree(tasks, source, next, now) {
 
 function promoteAncestors(tasks, task) {
 	const reopened = [];
-	const visited = { [task.id]: true };
+	const visited = new Set([task.id]);
 	let parentId = task.parentTaskId;
-	while (parentId && !visited[parentId]) {
-		visited[parentId] = true;
+	while (parentId && !visited.has(parentId)) {
+		visited.add(parentId);
 		const parent = findTaskById(tasks, parentId);
 		if (!parent) break;
 		if (parent.status === 'done' || (parent.status === 'todo' && task.status === 'doing')) {
@@ -152,11 +150,12 @@ function promoteAncestors(tasks, task) {
 }
 
 function assertRepeatCompatible(tasks, task) {
-	if (!task.repeat) return;
 	const ancestors = task.parentTaskId ? getTaskPath(tasks, task.parentTaskId) : [];
+	const repeatsAbove = ancestors.some(ancestor => !!ancestor.repeat);
+	if (!task.repeat && !repeatsAbove) return;
 	const descendants = getDescendantIds(tasks, task.id);
-	if (ancestors.some(function (ancestor) { return !!ancestor.repeat; })
-		|| tasks.some(function (candidate) { return descendants.has(candidate.id) && !!candidate.repeat; })) {
+	const repeatsBelow = tasks.some(candidate => descendants.has(candidate.id) && !!candidate.repeat);
+	if ((task.repeat && repeatsAbove) || repeatsBelow) {
 		throw new Error('同一路径上的父子任务不能同时设置重复规则');
 	}
 }
@@ -173,11 +172,11 @@ function assertValidParentTask(tasks, parentTaskId, selfTaskId) {
 	if (!parent) throw new Error('未找到父任务: ' + parentTaskId);
 	if (selfTaskId) {
 		let current = parent;
-		const visited = {};
+		const visited = new Set();
 		while (current) {
 			if (current.id === selfTaskId) throw new Error('任务层级不能形成循环');
-			if (!current.parentTaskId || visited[current.id]) break;
-			visited[current.id] = true;
+			if (!current.parentTaskId || visited.has(current.id)) break;
+			visited.add(current.id);
 			current = findTaskById(tasks, current.parentTaskId);
 		}
 	}
@@ -200,16 +199,11 @@ function getTaskStart(task) {
 	return task.dueStart !== undefined ? task.dueStart : task.dueDate;
 }
 
-function getTaskEnd(task) {
-	return task.dueEnd !== undefined ? task.dueEnd : getTaskStart(task);
-}
-
 // 单点截止时间：优先 dueEnd；回退 dueStart；再回退旧 dueDate。
 // All consumers that need the “截止时间” should use this instead of getTaskStart.
 function getTaskDeadline(task) {
-	return task.dueEnd !== undefined
-		? task.dueEnd
-		: (task.dueStart !== undefined ? task.dueStart : task.dueDate);
+	const end = task.dueEnd ?? task.dueStart ?? task.dueDate;
+	return task.allDay && end !== undefined ? new Date(end).setHours(23, 59, 59, 999) : end;
 }
 
 // 将任意两个端点归一化为合法任务时间字段：
@@ -257,12 +251,15 @@ function toChildOutput(t) {
 }
 
 function formatDate(ts) {
-	if (!ts) return undefined;
-	return new Date(ts).toISOString();
+	if (!Number.isFinite(ts)) return undefined;
+	const date = new Date(ts);
+	return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
 }
 
 function parseDate(iso) {
-	if (!iso) return undefined;
+	if (typeof iso === 'number') return Number.isFinite(new Date(iso).getTime()) ? iso : undefined;
+	if (typeof iso !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:$|[T ])/i.test(iso)) return undefined;
+	if (parseAllDayDate(iso.slice(0, 10)) === undefined) return undefined;
 	const ts = new Date(iso).getTime();
 	return Number.isNaN(ts) ? undefined : ts;
 }
@@ -270,7 +267,7 @@ function parseDate(iso) {
 function parseAllDayDate(value) {
 	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return undefined;
 	const parts = value.split('-').map(Number);
-	const date = new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
+	const date = new Date(value + 'T00:00:00');
 	return date.getFullYear() === parts[0] && date.getMonth() === parts[1] - 1 && date.getDate() === parts[2]
 		? date.getTime() : undefined;
 }
@@ -280,6 +277,7 @@ function parseTaskTime(value, allDay) {
 }
 
 function applyTaskSchedule(task, params) {
+	const previousDeadline = getTaskDeadline(task);
 	const hasStart = hasOwn(params, 'due_start');
 	const hasEnd = hasOwn(params, 'due_end');
 	const hasAllDay = hasOwn(params, 'all_day');
@@ -314,12 +312,13 @@ function applyTaskSchedule(task, params) {
 			nextEnd = e;
 		}
 	} else if (hasDate) {
-		// 旧 due_date 解释为单点截止时间，归并到 dueEnd；解析失败按“清除”处理（保留旧行为）
+		// 旧 due_date 仍支持单点截止；解析失败不能清除已有日期。
 		if (params.due_date === null) {
 			nextEnd = undefined;
 		} else {
 			const e = parseDate(params.due_date);
-			nextEnd = e; // undefined 时即清除
+			if (e === undefined) throw new Error('due_date 不是合法日期');
+			nextEnd = e;
 		}
 	} else {
 		nextEnd = task.dueEnd !== undefined ? task.dueEnd : task.dueDate;
@@ -330,11 +329,19 @@ function applyTaskSchedule(task, params) {
 	delete task.dueEnd;
 	delete task.dueDate;
 	const range = normalizeDateRange(nextStart, nextEnd);
+	if (allDay && range.dueEnd !== undefined) {
+		range.dueEnd = new Date(range.dueEnd).setHours(23, 59, 59, 999);
+		if (range.dueStart !== undefined) {
+			range.dueStart = startOfToday(range.dueStart);
+			if (range.dueStart === startOfToday(range.dueEnd)) delete range.dueStart;
+		}
+	}
 	if (range.dueStart !== undefined) task.dueStart = range.dueStart;
 	if (range.dueEnd !== undefined) task.dueEnd = range.dueEnd;
 
-	if (hasStart || hasEnd || hasAllDay || hasDate) {
+	if (previousDeadline !== getTaskDeadline(task)) {
 		delete task.remindedAt;
+		delete task.snoozedUntil;
 	}
 }
 
@@ -349,20 +356,6 @@ function createTaskHandler(dbStorage, params) {
 	}
 
 	const now = Date.now();
-	const allDay = params.all_day === true;
-	if (params.all_day !== undefined && typeof params.all_day !== 'boolean') throw new Error('all_day 必须是布尔值');
-	// 单点截止优先 due_end；旧 due_date 兼容并解释为单点截止；与 due_start 同时存在时自动按升序归一化
-	const parsedStart = params.due_start !== undefined ? parseTaskTime(params.due_start, allDay) : undefined;
-	const parsedEnd = params.due_end !== undefined ? parseTaskTime(params.due_end, allDay) : parseDate(params.due_date);
-	if (params.due_start !== undefined && parsedStart === undefined) throw new Error('due_start 不是合法日期');
-	if (params.due_end !== undefined && parsedEnd === undefined) throw new Error('due_end 不是合法日期');
-	const range = normalizeDateRange(parsedStart, parsedEnd);
-	const dueStart = range.dueStart;
-	const dueEnd = range.dueEnd;
-	const reminderOffset = normalizeReminderOffset(params.reminder_offset);
-	if (reminderOffset !== undefined && dueStart === undefined && dueEnd === undefined) {
-		throw new Error('设置提醒需要先有截止日期');
-	}
 	const repeat = normalizeRepeatRule(params.repeat);
 	const tasks = readTasksFromDb(dbStorage);
 	const parentTaskId = assertValidParentTask(tasks, params.parent_task_id);
@@ -381,12 +374,13 @@ function createTaskHandler(dbStorage, params) {
 		updatedAt: now,
 	};
 
-	if (dueStart !== undefined) task.dueStart = dueStart;
-	if (dueEnd !== undefined) task.dueEnd = dueEnd;
-	if (params.all_day === true) task.allDay = true;
+	applyTaskSchedule(task, params);
+	const reminderOffset = normalizeReminderOffset(params.reminder_offset);
+	if (reminderOffset !== undefined && task.dueEnd === undefined) throw new Error('设置提醒需要先有截止日期');
 	if (parentTaskId !== undefined) task.parentTaskId = parentTaskId;
 	if (reminderOffset !== undefined) task.reminderOffset = reminderOffset;
 	if (repeat !== undefined) task.repeat = repeat;
+	validateTaskTiming(task);
 	assertRepeatCompatible(tasks, task);
 
 	tasks.push(task);
@@ -463,7 +457,7 @@ function completeTaskHandler(dbStorage, params) {
 }
 
 function updateTaskHandler(dbStorage, params) {
-	params = omitOptionalNulls(params, ['title', 'status', 'priority', 'tags', 'group', 'description', 'due_date']);
+	params = omitOptionalNulls(params, ['title', 'status', 'priority', 'tags', 'group', 'description', 'due_date', 'archived', 'detach_from_parent']);
 	const taskId = params && params.task_id;
 	if (!taskId) {
 		throw new Error('task_id 不能为空');
@@ -523,13 +517,15 @@ function updateTaskHandler(dbStorage, params) {
 		if (offset !== undefined && getTaskDeadline(task) === undefined) {
 			throw new Error('设置提醒需要先有截止日期');
 		}
+		if (task.reminderOffset !== offset) {
+			delete task.remindedAt;
+			delete task.snoozedUntil;
+		}
 		if (offset === undefined) {
 			delete task.reminderOffset;
 		} else {
 			task.reminderOffset = offset;
 		}
-		// 提醒设置变更后重置 remindedAt
-		delete task.remindedAt;
 	}
 	if (hasOwn(params, 'repeat')) {
 		const rule = normalizeRepeatRule(params.repeat);
@@ -539,7 +535,8 @@ function updateTaskHandler(dbStorage, params) {
 			task.repeat = rule;
 		}
 	}
-	if (task.repeat && (hasOwn(params, 'repeat') || hasOwn(params, 'parent_task_id'))) assertRepeatCompatible(tasks, task);
+	validateTaskTiming(task);
+	if (hasOwn(params, 'repeat') || task.parentTaskId !== previousParentTaskId) assertRepeatCompatible(tasks, task);
 	if (hasOwn(params, 'archived')) {
 		if (params.archived === true) task.archivedAt = Date.now();
 		else if (params.archived === false || params.archived === null) delete task.archivedAt;
@@ -739,7 +736,7 @@ function searchTasksHandler(dbStorage, params) {
 	if (p.show_completed === false) {
 		tasks = tasks.filter(function (t) { return t.status !== 'done' });
 	}
-	if (p.group) {
+	if (p.group !== undefined) {
 		tasks = tasks.filter(function (t) { return t.group === p.group });
 	}
 	const tagFilter = asArray(p.tags);
@@ -762,13 +759,17 @@ function searchTasksHandler(dbStorage, params) {
 	}
 	const dueAfter = parseDate(p.due_after);
 	const dueBefore = parseDate(p.due_before);
+	if (p.due_after !== undefined && dueAfter === undefined) throw new Error('due_after 不是合法日期');
+	if (p.due_before !== undefined && dueBefore === undefined) throw new Error('due_before 不是合法日期');
+	if (dueAfter !== undefined && dueBefore !== undefined && dueAfter > dueBefore) throw new Error('due_after 不能晚于 due_before');
 	const hasDateFilter = dueAfter !== undefined || dueBefore !== undefined;
 	if (hasDateFilter) {
 		const includeNoDue = p.include_no_due === true;
 		tasks = tasks.filter(function (t) {
 			const deadline = getTaskDeadline(t);
-			const start = getTaskStart(t) !== undefined ? getTaskStart(t) : deadline;
-			const end = getTaskEnd(t) !== undefined ? getTaskEnd(t) : deadline;
+			const first = getTaskStart(t) ?? deadline;
+			const start = t.allDay && first !== undefined ? startOfToday(first) : first;
+			const end = deadline;
 			if (start === undefined) return includeNoDue;
 			if (dueAfter !== undefined && (end === undefined || end < dueAfter)) return false;
 			if (dueBefore !== undefined && start > dueBefore) return false;
@@ -799,7 +800,7 @@ function searchTasksHandler(dbStorage, params) {
 	const offset = typeof p.offset === 'number' && p.offset >= 0 ? p.offset : 0;
 	const sliced = tasks.slice(offset, offset + limit);
 
-	const childTasksByParentId = {};
+	const childTasksByParentId = Object.create(null);
 	allTasks.forEach(function (task) {
 		if (task.archivedAt === undefined && p.archived === true) return;
 		if (task.archivedAt !== undefined && p.archived !== true) return;
@@ -808,8 +809,9 @@ function searchTasksHandler(dbStorage, params) {
 		childTasksByParentId[task.parentTaskId].push(toChildOutput(task));
 	});
 
+	const byId = new Map(allTasks.map(task => [task.id, task]));
 	const result = sliced.map(function (task) {
-		const path = getTaskPath(allTasks, task.id).map(function (item) { return { id: item.id, title: item.title }; });
+		const path = getTaskPath(allTasks, task.id, byId).map(function (item) { return { id: item.id, title: item.title }; });
 		return Object.assign(toTaskListOutput(task, childTasksByParentId[task.id] || []), {
 			level: path.length,
 			path: path,
@@ -821,21 +823,22 @@ function searchTasksHandler(dbStorage, params) {
 
 // ── Overview handler ──────────────────────────────────────────────────
 
-function startOfToday(now) {
+function startOfToday(now, offsetDays = 0) {
 	const d = new Date(now);
 	d.setHours(0, 0, 0, 0);
+	if (offsetDays) d.setDate(d.getDate() + offsetDays);
 	return d.getTime();
 }
 
 function taskOverviewHandler(dbStorage, params) {
 	const p = omitOptionalNulls(params, ['group']);
 	let tasks = readTasksFromDb(dbStorage).filter(function (task) { return task.archivedAt === undefined; });
-	if (p.group) {
+	if (p.group !== undefined) {
 		tasks = tasks.filter(function (t) { return t.group === p.group });
 	}
 	const now = Date.now();
 	const todayStart = startOfToday(now);
-	const todayEnd = todayStart + 24 * 60 * 60 * 1000 - 1;
+	const todayEnd = startOfToday(now, 1) - 1;
 
 	const byStatus = { todo: 0, doing: 0, done: 0 };
 	const byPriority = { low: 0, medium: 0, high: 0, urgent: 0 };
@@ -1047,11 +1050,12 @@ const BULK_UPDATE_MAX = 100;
 
 function bulkUpdateHandler(dbStorage, params) {
 	const p = omitOptionalNulls(params, ['status', 'priority', 'group', 'archived']);
-	const ids = Array.isArray(p.task_ids) ? p.task_ids : [];
-	if (ids.length === 0) throw new Error('task_ids 不能为空');
-	if (ids.length > BULK_UPDATE_MAX) {
+	if (!Array.isArray(p.task_ids) || !p.task_ids.length) throw new Error('task_ids 不能为空');
+	if (p.task_ids.length > BULK_UPDATE_MAX) {
 		throw new Error('单次最多更新 ' + BULK_UPDATE_MAX + ' 个任务');
 	}
+	if (p.task_ids.some(id => typeof id !== 'string' || !id.trim())) throw new Error('task_ids 必须为非空 ID 列表');
+	const ids = [...new Set(p.task_ids)];
 	const hasUpdate = p.status !== undefined || p.priority !== undefined || p.group !== undefined || p.archived !== undefined;
 	if (!hasUpdate) throw new Error('至少需要提供 status、priority、group 或 archived 之一');
 	if (p.status !== undefined && !isTaskStatus(p.status)) throw new Error('任务状态无效');
@@ -1060,31 +1064,31 @@ function bulkUpdateHandler(dbStorage, params) {
 	if (p.archived !== undefined && typeof p.archived !== 'boolean') throw new Error('archived 必须是布尔值');
 
 	const tasks = readTasksFromDb(dbStorage);
-	const byId = {};
-	tasks.forEach(function (t) { byId[t.id] = t });
-	const requestedIds = new Set(ids);
+	const byId = new Map(tasks.map(task => [task.id, task]));
 	const notFound = [];
 	const blocked = [];
 	const reopenedAncestorIds = new Set();
-	let updated = 0;
+	const updatedIds = [];
 	const now = Date.now();
+	// Complete leaves first: completing a repeating leaf can add a new unfinished sibling.
+	if (p.status === 'done') ids.sort((a, b) => getTaskPath(tasks, b, byId).length - getTaskPath(tasks, a, byId).length);
 	ids.forEach(function (id) {
-		const task = byId[id];
+		const task = byId.get(id);
 		if (!task) {
 			notFound.push(id);
 			return;
 		}
-		if (p.status === 'done' && [...getDescendantIds(tasks, id)].some(function (childId) {
-			const child = byId[childId];
-			return child && child.status !== 'done' && !requestedIds.has(childId);
-		})) {
-			blocked.push(id);
-			return;
+		if (p.status === 'done') {
+			const descendants = getDescendantIds(tasks, id);
+			if (tasks.some(child => descendants.has(child.id) && child.status !== 'done')) {
+				blocked.push(id);
+				return;
+			}
 		}
 		const previousStatus = task.status;
 		if (p.status !== undefined) task.status = p.status;
 		if (p.priority !== undefined) task.priority = p.priority;
-		if (p.group !== undefined) task.group = p.group;
+		if (p.group !== undefined) task.group = p.group.trim();
 		if (p.archived === true) task.archivedAt = now;
 		if (p.archived === false) delete task.archivedAt;
 		task.updatedAt = now;
@@ -1098,12 +1102,11 @@ function bulkUpdateHandler(dbStorage, params) {
 		if (p.status !== undefined && p.status !== 'done' && previousStatus !== p.status) {
 			for (const ancestorId of promoteAncestors(tasks, task)) reopenedAncestorIds.add(ancestorId);
 		}
-		updated++;
+		updatedIds.push(id);
 	});
 	if (p.archived !== undefined) {
 		const affected = new Set();
-		for (const id of ids) {
-			if (!byId[id]) continue;
+		for (const id of updatedIds) {
 			for (const descendantId of getSubtreeIds(tasks, id)) affected.add(descendantId);
 		}
 		for (const task of tasks) {
@@ -1113,8 +1116,8 @@ function bulkUpdateHandler(dbStorage, params) {
 			task.updatedAt = now;
 		}
 	}
-	if (updated > 0) writeTasksToDb(dbStorage, tasks);
-	return Object.assign({ updated: updated, not_found: notFound },
+	if (updatedIds.length) writeTasksToDb(dbStorage, tasks);
+	return Object.assign({ updated: updatedIds.length, not_found: notFound },
 		blocked.length ? { blocked: blocked } : {},
 		reopenedAncestorIds.size ? { reopened_ancestor_ids: [...reopenedAncestorIds] } : {});
 }
@@ -1148,6 +1151,7 @@ function normalizeReminderOffset(value) {
 	if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
 		throw new Error('reminder_offset 必须为非负数');
 	}
+	if (!Number.isFinite(new Date(-value * MS_PER_MINUTE).getTime())) throw new Error('reminder_offset 超出日期范围');
 	return value;
 }
 
@@ -1180,23 +1184,38 @@ function normalizeRepeatRule(value) {
 	return rule;
 }
 
+function shiftLocalDays(ts, days) {
+	const date = new Date(ts);
+	return date.setDate(date.getDate() + days);
+}
+
+function localDayNumber(ts) {
+	const date = new Date(ts);
+	return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / MS_PER_DAY;
+}
+
 function computeNextDueDate(task, now) {
 	const rule = task.repeat;
 	if (!rule) throw new Error('任务无重复规则');
-	const base = getTaskDeadline(task) !== undefined ? getTaskDeadline(task) : (now || Date.now());
-	switch (rule.type) {
-		case 'daily':
-		case 'custom':
-			return base + rule.interval * MS_PER_DAY;
-		case 'weekly':
-			return base + rule.interval * MS_PER_WEEK;
-		case 'monthly': {
-			const d = new Date(base);
-			d.setMonth(d.getMonth() + rule.interval);
-			return d.getTime();
-		}
-		default:
-			return base + rule.interval * MS_PER_DAY;
+	const base = getTaskDeadline(task) ?? now ?? Date.now();
+	let next;
+	if (rule.type === 'monthly') {
+		const date = new Date(base);
+		next = date.setMonth(date.getMonth() + rule.interval);
+	} else if (task.allDay && Number.isInteger(rule.interval)) {
+		next = shiftLocalDays(base, rule.interval * (rule.type === 'weekly' ? 7 : 1));
+	} else {
+		next = new Date(base + rule.interval * (rule.type === 'weekly' ? MS_PER_WEEK : MS_PER_DAY)).getTime();
+	}
+	if (!Number.isFinite(next) || next <= base) throw new Error('repeat.interval 无法产生有效的下一次日期');
+	return next;
+}
+
+function validateTaskTiming(task) {
+	if (task.repeat) computeNextDueDate(task);
+	const reminder = computeReminderAtPure(task);
+	if (reminder !== undefined && !Number.isFinite(new Date(reminder).getTime())) {
+		throw new Error('reminder_offset 超出日期范围');
 	}
 }
 
@@ -1251,7 +1270,9 @@ function buildNextInstancePure(task, now) {
 	const baseDeadline = getTaskDeadline(task) !== undefined ? getTaskDeadline(task) : ts;
 	if (baseStart !== undefined) {
 		const offset = baseDeadline - baseStart;
-		next.dueStart = nextDue - offset;
+		next.dueStart = task.allDay
+			? startOfToday(nextDue, localDayNumber(baseStart) - localDayNumber(baseDeadline))
+			: nextDue - offset;
 		next.dueEnd = nextDue;
 	} else {
 		next.dueEnd = nextDue;
@@ -1263,14 +1284,7 @@ function buildNextInstancePure(task, now) {
 // ── Template handlers (independent storage, dep-injected) ─────────────
 
 function readTemplatesFromDb(dbStorage) {
-	try {
-		const raw = dbStorage.getItem(TEMPLATES_STORAGE_KEY);
-		if (typeof raw !== 'string') return [];
-		const parsed = JSON.parse(raw);
-		return Array.isArray(parsed) ? parsed : [];
-	} catch {
-		return [];
-	}
+	return parseCollection(dbStorage.getItem(TEMPLATES_STORAGE_KEY), TEMPLATES_STORAGE_KEY);
 }
 
 function writeTemplatesToDb(dbStorage, templates) {
@@ -1286,7 +1300,7 @@ function generateTemplateId() {
 }
 
 function normalizeTemplateChildTasks(value, defaults, depth) {
-	if (!Array.isArray(value)) return null;
+	if (!Array.isArray(value)) throw new Error('child_tasks 必须为数组');
 	depth = depth || 2;
 	return value.map(function (child) {
 		if (!child || typeof child !== 'object' || Array.isArray(child) || typeof child.title !== 'string' || !child.title.trim()) {
@@ -1311,7 +1325,16 @@ function normalizeTemplateChildTasks(value, defaults, depth) {
 	});
 }
 
+function storedTemplateSteps(tpl) {
+	if (Array.isArray(tpl.childTasks)) return tpl.childTasks;
+	if (Array.isArray(tpl.children)) return tpl.children.map(title => ({ title }));
+	return (tpl.subtasks || []).map(step => ({ title: step.title }));
+}
+
 function toTemplateOutput(tpl) {
+	const steps = normalizeTemplateChildTasks(storedTemplateSteps(tpl), {
+		priority: tpl.priority || 'medium', tags: tpl.tags || [], group: tpl.group || '',
+	});
 	return {
 		id: tpl.id,
 		name: tpl.name,
@@ -1320,10 +1343,8 @@ function toTemplateOutput(tpl) {
 		tags: tpl.tags || [],
 		group: tpl.group || '',
 		description: tpl.description || '',
-		children: Array.isArray(tpl.children) ? tpl.children : (tpl.subtasks || []).map(function (subtask) { return subtask.title; }),
-		child_tasks: Array.isArray(tpl.childTasks) ? tpl.childTasks : (Array.isArray(tpl.children) ? tpl.children.map(function (title) {
-			return { title: title, priority: tpl.priority || 'medium', tags: (tpl.tags || []).slice(), group: tpl.group || '', description: '' };
-		}) : []),
+		children: steps.map(step => step.title),
+		child_tasks: steps,
 		reminder_offset: tpl.reminderOffset,
 		created_at: formatDate(tpl.createdAt),
 		updated_at: formatDate(tpl.updatedAt),
@@ -1343,6 +1364,9 @@ function createTemplateHandler(dbStorage, params) {
 	const now = Date.now();
 	const tags = Array.isArray(params.tags) ? params.tags : [];
 	const group = typeof params.group === 'string' ? params.group.trim() : '';
+	if (params.children !== undefined && (!Array.isArray(params.children) || params.children.some(title => typeof title !== 'string' || !title.trim()))) {
+		throw new Error('children 必须为非空字符串数组');
+	}
 	const childTasks = params.child_tasks !== undefined
 		? normalizeTemplateChildTasks(params.child_tasks, { priority: priority, tags: tags, group: group })
 		: (Array.isArray(params.children) ? params.children.filter(function (title) { return typeof title === 'string' && title.trim(); }).map(function (title) {
@@ -1442,22 +1466,13 @@ function applyTemplateHandler(dbStorage, params) {
 	const tpl = list.find(function (t) { return t.id === id });
 	if (!tpl) throw new Error('未找到模板: ' + id);
 
-	const title = (params.title && typeof params.title === 'string') ? params.title.trim() : tpl.title;
+	const title = params.title === undefined ? tpl.title : params.title.trim();
+	if (!title) throw new Error('任务标题不能为空');
 	const priority = params.priority === undefined ? (tpl.priority || 'medium') : params.priority;
 	if (!isTaskPriority(priority)) throw new Error('任务优先级无效');
 	const tags = Array.isArray(params.tags) ? params.tags : (tpl.tags || []).slice();
-	const group = (params.group && typeof params.group === 'string') ? params.group.trim() : (tpl.group || '');
+	const group = params.group !== undefined ? params.group.trim() : (tpl.group || '');
 	const description = typeof params.description === 'string' ? params.description : (tpl.description || '');
-	const allDay = params.all_day === true;
-	// 单点截止优先 due_end；旧 due_date 兼容并解释为单点截止；与 due_start 同时存在时自动按升序归一化
-	const parsedStart = params.due_start !== undefined ? parseTaskTime(params.due_start, allDay) : undefined;
-	const parsedEnd = params.due_end !== undefined ? parseTaskTime(params.due_end, allDay) : parseDate(params.due_date);
-	if (params.due_start !== undefined && parsedStart === undefined) throw new Error('due_start 不是合法日期');
-	if (params.due_end !== undefined && parsedEnd === undefined) throw new Error('due_end 不是合法日期');
-	const range = normalizeDateRange(parsedStart, parsedEnd);
-	const dueStart = range.dueStart;
-	const dueEnd = range.dueEnd;
-
 	const now = Date.now();
 	const task = {
 		id: generateId(),
@@ -1471,29 +1486,35 @@ function applyTemplateHandler(dbStorage, params) {
 		createdAt: now,
 		updatedAt: now,
 	};
-	if (dueStart !== undefined) task.dueStart = dueStart;
-	if (dueEnd !== undefined) task.dueEnd = dueEnd;
-	if (params.all_day === true) task.allDay = true;
+	const useTemplateDate = params.due_start === undefined && params.due_end === undefined && params.due_date === undefined;
+	if (useTemplateDate && tpl.dateRule && tpl.dateRule.type !== 'none') {
+		const rule = tpl.dateRule;
+		if (!(rule.type === 'fixed' && Number.isFinite(rule.date)) && !(rule.type === 'relative' && Number.isInteger(rule.offsetDays))) {
+			throw new Error('模板日期规则无效');
+		}
+		const date = new Date(rule.type === 'fixed' ? rule.date : now);
+		if (rule.type === 'relative') date.setDate(date.getDate() + rule.offsetDays);
+		if (!Number.isFinite(date.getTime())) throw new Error('模板日期无效');
+		task.dueEnd = date.setHours(23, 59, 59, 999);
+		task.allDay = true;
+	}
+	applyTaskSchedule(task, params);
 	const reminderOffset = hasOwn(params, 'reminder_offset')
 		? normalizeReminderOffset(params.reminder_offset)
 		: tpl.reminderOffset;
 	if (reminderOffset !== undefined) {
-		if (dueStart === undefined && dueEnd === undefined) throw new Error('设置提醒需要先有截止日期');
+		if (task.dueEnd === undefined) throw new Error('设置提醒需要先有截止日期');
 		task.reminderOffset = reminderOffset;
 	}
+	validateTaskTiming(task);
 
 	const tasks = readTasksFromDb(dbStorage);
 	tasks.push(task);
-	const childTasks = params.child_tasks !== undefined
-		? normalizeTemplateChildTasks(params.child_tasks, { priority: priority, tags: tags, group: group })
-		: (Array.isArray(tpl.childTasks) ? tpl.childTasks : (Array.isArray(tpl.children) ? tpl.children.map(function (title) {
-		return { title: title, priority: task.priority, tags: task.tags, group: task.group, description: '' };
-		}) : (tpl.subtasks || []).map(function (subtask) { return { title: subtask.title, priority: task.priority, tags: task.tags, group: task.group, description: '' }; })));
+	const childTasks = normalizeTemplateChildTasks(params.child_tasks ?? storedTemplateSteps(tpl), task);
 	childTasks.forEach(function (child) {
-		if (!child || typeof child.title !== 'string' || !child.title.trim()) return;
 		const second = {
-			id: generateId(), title: child.title.trim(), status: 'todo', priority: isTaskPriority(child.priority) ? child.priority : task.priority,
-			tags: Array.isArray(child.tags) ? child.tags.slice() : task.tags.slice(), group: typeof child.group === 'string' ? child.group : task.group, description: typeof child.description === 'string' ? child.description : '', subtasks: [], parentTaskId: task.id,
+			id: generateId(), title: child.title, status: 'todo', priority: child.priority,
+			tags: child.tags, group: child.group, description: child.description, subtasks: [], parentTaskId: task.id,
 			createdAt: now, updatedAt: now,
 		};
 		tasks.push(second);
@@ -1545,7 +1566,9 @@ function snoozeReminderHandler(dbStorage, params) {
 	const task = findTaskById(tasks, taskId);
 	if (!task) throw new Error('未找到任务: ' + taskId);
 
-	task.snoozedUntil = Date.now() + minutes * MS_PER_MINUTE;
+	const until = Date.now() + minutes * MS_PER_MINUTE;
+	if (!Number.isFinite(new Date(until).getTime())) throw new Error('minutes 超出可存储的日期范围');
+	task.snoozedUntil = until;
 	// snooze 期间视为未提醒：清除 remindedAt 以便到点再触发
 	delete task.remindedAt;
 	task.updatedAt = Date.now();
@@ -1585,9 +1608,8 @@ function dismissReminderHandler(dbStorage, params) {
 
 function computeReminderAtPure(task) {
 	const deadline = getTaskDeadline(task);
-	if (deadline === undefined) return undefined;
-	const offset = task.reminderOffset || 0;
-	return deadline - offset * MS_PER_MINUTE;
+	if (deadline === undefined || task.reminderOffset == null) return undefined;
+	return deadline - task.reminderOffset * MS_PER_MINUTE;
 }
 
 function listDueRemindersHandler(dbStorage, params) {
@@ -1633,7 +1655,7 @@ function listDueRemindersHandler(dbStorage, params) {
 }
 
 function countValues(values) {
-	const counts = {};
+	const counts = Object.create(null);
 	values.forEach(function (value) {
 		if (typeof value !== 'string' || !value.trim()) return;
 		const key = value.trim();
@@ -1649,7 +1671,7 @@ function getReviewHandler(dbStorage) {
 	const visible = tasks.filter(function (task) { return task.archivedAt === undefined; });
 	const now = Date.now();
 	const today = startOfToday(now);
-	const weekEnd = today + 7 * MS_PER_DAY - 1;
+	const weekEnd = startOfToday(now, 7) - 1;
 	const byStatus = { todo: 0, doing: 0, done: 0 };
 	const byPriority = { low: 0, medium: 0, high: 0, urgent: 0 };
 	let overdue = 0;
@@ -1663,13 +1685,9 @@ function getReviewHandler(dbStorage) {
 		else if (task.status !== 'done' && deadline >= today && deadline <= weekEnd) dueNextSevenDays++;
 		if (task.status !== 'done' && deadline !== undefined && deadline < today) overdue++;
 	});
-	let history = [];
-	try {
-		const raw = dbStorage.getItem('jianyue.pomodoro.history');
-		const parsed = typeof raw === 'string' ? JSON.parse(raw) : [];
-		history = Array.isArray(parsed) ? parsed : [];
-	} catch { history = []; }
-	const sevenDaysAgo = today - 6 * MS_PER_DAY;
+	const historyKey = 'jianyue.pomodoro.history';
+	const history = parseStoredArray(dbStorage.getItem(historyKey), historyKey);
+	const sevenDaysAgo = startOfToday(now, -6);
 	const focusMinutes = history.reduce(function (sum, session) {
 		return sum + (session && session.status === 'finished' && typeof session.durationMinutes === 'number' && typeof session.endsAt === 'number' && session.endsAt >= sevenDaysAgo && session.endsAt <= now ? session.durationMinutes : 0);
 	}, 0);
@@ -1678,7 +1696,7 @@ function getReviewHandler(dbStorage) {
 	const percent = function (part, total) { return total ? Math.round(part * 100 / total) : 0; };
 	const trend = [];
 	for (let day = 6; day >= 0; day--) {
-		const point = today - day * MS_PER_DAY;
+		const point = startOfToday(now, -day);
 		const date = new Date(point);
 		trend.push({
 			date: String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0'),

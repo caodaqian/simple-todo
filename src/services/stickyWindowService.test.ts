@@ -45,7 +45,7 @@ describe('stickyWindowService', () => {
 			show: true,
 			frame: false,
 			alwaysOnTop: true,
-			skipTaskbar: true,
+			skipTaskbar: false,
 			webPreferences: {
 				preload: './preload/stickyWindowPreload.js',
 				zoomFactor: 1,
@@ -58,6 +58,65 @@ describe('stickyWindowService', () => {
 			senderId: expect.stringMatching(/^sticky-/),
 		}));
 		expect(hideMainWindow).toHaveBeenCalledWith(true);
+	});
+
+	it('folds the native frame, restores user dimensions, and reopens minimized windows without repinning them', async () => {
+		let size: [number, number] = [510, 640];
+		let minimum: [number, number] = [320, 360];
+		let pinned = true;
+		let minimized = false;
+		const win = {
+			show: vi.fn(), isDestroyed: () => false, webContents: { send: vi.fn() },
+			getSize: () => size, getMinimumSize: () => minimum,
+			setMinimumSize: (w: number, h: number) => { minimum = [w, h]; },
+			setSize: (w: number, h: number) => { size = [Math.max(w, minimum[0]), Math.max(h, minimum[1])]; },
+			setResizable: vi.fn(),
+			isAlwaysOnTop: () => pinned, setAlwaysOnTop: (value: boolean) => { pinned = value; },
+			isMinimized: () => minimized, minimize: () => { minimized = true; }, restore: () => { minimized = false; },
+		};
+		window.utools = { createBrowserWindow: (_url: string, _options: unknown, ready: () => void) => {
+			ready();
+			return win;
+		} } as unknown as typeof window.utools;
+		const { openStickyNoteWindow, handleStickyWindowCommand } = await import('./stickyWindowService');
+		openStickyNoteWindow(source);
+		const command = (detail: string) => handleStickyWindowCommand(new CustomEvent('jianyue:sticky-window-command', { detail }));
+		command('toggle-pin');
+		expect(pinned).toBe(false);
+		command('toggle-collapse');
+		expect(size[1]).toBeLessThanOrEqual(50);
+		expect(win.webContents.send).toHaveBeenCalledWith('jianyue:sticky-window-state', { pinned: false, collapsed: true });
+		command('toggle-collapse');
+		expect(size).toEqual([510, 640]);
+		expect(minimum).toEqual([320, 360]);
+		command('toggle-collapse');
+		command('minimize');
+		expect(minimized).toBe(true);
+		openStickyNoteWindow(source);
+		expect(minimized).toBe(false);
+		expect(size[1]).toBeGreaterThan(50);
+		expect(pinned).toBe(false);
+		command('get-state');
+		expect(win.webContents.send).toHaveBeenLastCalledWith('jianyue:sticky-window-state', { pinned: false, collapsed: false });
+	});
+
+	it('restores the previous minimum if a native collapse fails partway', async () => {
+		const setMinimumSize = vi.fn();
+		const setSize = vi.fn().mockImplementationOnce(() => { throw new Error('resize failed'); });
+		const send = vi.fn();
+		const win = {
+			isDestroyed: () => false, isAlwaysOnTop: () => true, getSize: () => [480, 550],
+			getMinimumSize: () => [320, 360], setMinimumSize, setSize, setResizable: vi.fn(), webContents: { send },
+		};
+		window.utools = { createBrowserWindow: () => win } as unknown as typeof window.utools;
+		const { openStickyNoteWindow, handleStickyWindowCommand } = await import('./stickyWindowService');
+		openStickyNoteWindow(source);
+		const toggle = new CustomEvent('jianyue:sticky-window-command', { detail: 'toggle-collapse' });
+		handleStickyWindowCommand(toggle);
+		expect(setMinimumSize).toHaveBeenLastCalledWith(320, 360);
+		expect(send).toHaveBeenLastCalledWith('jianyue:sticky-window-state', { pinned: true, collapsed: false });
+		handleStickyWindowCommand(toggle);
+		expect(send).toHaveBeenLastCalledWith('jianyue:sticky-window-state', { pinned: true, collapsed: true });
 	});
 
 	it('sends the initial source after the custom window finishes loading', async () => {

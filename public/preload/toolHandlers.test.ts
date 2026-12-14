@@ -164,14 +164,14 @@ describe('toolHandlers – pure logic', () => {
 			expect(readTasksFromDb(db)).toEqual([]);
 		});
 
-		it('returns empty array when storage does not contain an array', () => {
+		it('rejects storage that does not contain an array', () => {
 			db.setItem(STORAGE_KEY, JSON.stringify({ id: 'not-an-array' }));
-			expect(readTasksFromDb(db)).toEqual([]);
+			expect(() => readTasksFromDb(db)).toThrow('数据格式错误');
 		});
 
-		it('returns empty array when storage contains invalid JSON', () => {
+		it('rejects invalid stored JSON instead of treating it as an empty task list', () => {
 			db.setItem(STORAGE_KEY, '{not json');
-			expect(readTasksFromDb(db)).toEqual([]);
+			expect(() => readTasksFromDb(db)).toThrow('数据格式错误');
 		});
 
 		it('round-trips tasks through storage', () => {
@@ -437,12 +437,12 @@ describe('toolHandlers – pure logic', () => {
 			expect(t).not.toHaveProperty('dueDate');
 		});
 
-		it('removes dueDate when due_date is unparseable', () => {
+		it('preserves dueDate when due_date is unparseable', () => {
 			seedTask(db, { id: 'u3', title: 't', dueDate: 123 });
-			updateTaskHandler(db, { task_id: 'u3', due_date: 'not-a-date' });
+			expect(() => updateTaskHandler(db, { task_id: 'u3', due_date: 'not-a-date' })).toThrow('due_date');
 			const stored = db.snapshot() as Array<Record<string, unknown>>;
 			const t = stored.find(x => x.id === 'u3')!;
-			expect(t).not.toHaveProperty('dueDate');
+			expect(t.dueDate).toBe(123);
 		});
 
 		it('migrates a legacy dueDate without clearing it during an unrelated update', () => {
@@ -1713,7 +1713,7 @@ describe('unified MCP task contract', () => {
 
 		const task = (db.snapshot() as Array<Record<string, unknown>>)[0]!;
 		expect(task.dueStart).toBe(new Date(2026, 7, 8).getTime());
-		expect(task.dueEnd).toBe(new Date(2026, 7, 10).getTime());
+		expect(task.dueEnd).toBe(new Date(2026, 7, 10, 23, 59, 59, 999).getTime());
 		expect(task.allDay).toBe(true);
 		expect(task).not.toHaveProperty('dueDate');
 	});
@@ -1843,7 +1843,7 @@ describe('unified MCP task contract', () => {
 		handlers.updateTaskHandler(db, { task_id: change.task_id, ...change.patch });
 
 		const task = (db.snapshot() as Array<Record<string, unknown>>).find((item) => item.id === change.task_id)!;
-		expect(task.dueEnd).toBe(new Date(2026, 7, 11).getTime());
+		expect(task.dueEnd).toBe(new Date(2026, 7, 11, 23, 59, 59, 999).getTime());
 		expect(task.allDay).toBe(true);
 		vi.useRealTimers();
 	});

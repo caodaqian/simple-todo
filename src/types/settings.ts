@@ -1,8 +1,12 @@
 export type AppearanceMode = 'light' | 'dark' | 'system';
 
-export type TodoView = 'list' | 'kanban' | 'eisenhower' | 'calendar';
+export const TODO_VIEW_LABELS = { list: '列表', kanban: '看板', eisenhower: '四象限', calendar: '日历' } as const;
+export type TodoView = keyof typeof TODO_VIEW_LABELS;
 
-export type DailyStickySection = 'today' | 'week' | 'overdue' | 'inbox' | 'done' | 'archived';
+export const STICKY_SECTION_LABELS = {
+	today: '今天', week: '最近7天', overdue: '已过期', inbox: '收集箱', done: '已完成', archived: '已归档',
+} as const;
+export type DailyStickySection = keyof typeof STICKY_SECTION_LABELS;
 
 export interface DailyStickySettings {
 	enabled: boolean;

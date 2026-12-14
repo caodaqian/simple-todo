@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp, nextTick, type App } from 'vue';
 import { taskService } from '../../services/taskService';
+import { settingsService } from '../../services/settingsService';
+import { stickyNoteService } from '../../services/stickyNoteService';
 import type { Task } from '../../types/task';
 import StickyNoteWindow from './index.vue';
 
@@ -29,6 +31,52 @@ describe('StickyNoteWindow', () => {
 		app.mount(root);
 		await nextTick();
 	};
+
+	it('switches ranges, saved views and grouping without reverting to the launch source on refresh', async ({ onTestFinished }) => {
+		const originalSource = stickyNoteService.getSource();
+		onTestFinished(() => { stickyNoteService.saveSource(originalSource); });
+		vi.useFakeTimers();
+		const saved = { id: 'work', name: '工作看板', view: 'kanban' as const, section: 'group:工作', filter: { group: '工作' }, starred: false };
+		vi.spyOn(settingsService, 'getViews').mockReturnValue([saved]);
+		window.sessionStorage.setItem('jianyue.sticky.init', JSON.stringify({
+			type: 'sticky-note', source: { sourceKind: 'current', title: '今天', view: 'list', section: 'today', filter: { dateRule: { preset: 'today' } }, updatedAt: 1 },
+		}));
+		taskService.replaceAll([task({ id: 'finished', title: '完成的事', status: 'done' }), task({ id: 'work', title: '工作任务', group: '工作' })]);
+		await mount();
+		const select = async (label: string, value: string) => {
+			const picker = root!.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
+			expect(picker).not.toBeNull();
+			picker!.value = value;
+			picker!.dispatchEvent(new Event('change'));
+			await nextTick();
+		};
+		await select('切换便签视图', 'done');
+		await vi.advanceTimersByTimeAsync(2100);
+		expect(root!.querySelector('.sticky-body')?.textContent).toContain('完成的事');
+		expect(root!.querySelector('.sticky-body')?.textContent).not.toContain('工作任务');
+		await select('切换便签视图', 'saved:work');
+		expect(root!.querySelector('.sticky-group__header')?.textContent).toContain('待办');
+		await select('便签布局', 'eisenhower');
+		expect(root!.querySelector('.sticky-group__header')?.textContent).toContain('紧急不重要');
+		expect(root!.querySelector('.sticky-body')?.textContent).toContain('工作任务');
+	});
+
+	it('requests native window actions and reflects confirmed fold and pin states in the header', async () => {
+		const sendToParent = vi.fn();
+		Object.defineProperty(window, 'utools', { configurable: true, value: { getWindowType: () => 'browser', sendToParent } });
+		await mount();
+		for (const [label, command] of [['取消置顶', 'toggle-pin'], ['折叠便签', 'toggle-collapse'], ['最小化便签', 'minimize']]) {
+			const button = root!.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+			expect(button).not.toBeNull();
+			button!.click();
+			expect(sendToParent).toHaveBeenCalledWith('jianyue:sticky-window-command', command);
+		}
+		window.dispatchEvent(new CustomEvent('jianyue:sticky-window-state', { detail: { pinned: false, collapsed: true } }));
+		await nextTick();
+		expect(root!.querySelector('[aria-label="置顶便签"]')?.getAttribute('aria-pressed')).toBe('false');
+		expect(root!.querySelector('[aria-label="展开便签"]')).not.toBeNull();
+		expect(root!.querySelector<HTMLElement>('.sticky-body')?.style.display).toBe('none');
+	});
 
 	it('清单突出任务、描述摘要和子任务进度，子任务在父任务详情中显示', async () => {
 		taskService.replaceAll([
@@ -260,6 +308,7 @@ describe('StickyNoteWindow', () => {
 	afterEach(() => {
 		window.sessionStorage.removeItem('jianyue.sticky.init');
 		app?.unmount();
+		vi.useRealTimers();
 		root?.remove();
 		app = null;
 		root = null;

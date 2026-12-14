@@ -4,7 +4,9 @@
   useTheme();
   const { applyMainWindowHeight } = useWindowPreferences();
 
-  import { onMounted } from 'vue';
+  import { onMounted, onUnmounted } from 'vue';
+  import { handleStickyWindowCommand } from './services/stickyWindowService';
+  import { STICKY_WINDOW_COMMAND } from './types/stickyNote';
   import StickyNoteWindow from './views/StickyNoteWindow/index.vue';
   import TodoHub from './views/TodoHub/index.vue';
 
@@ -25,6 +27,7 @@
   };
   const isStickyWindow = windowMode === 'sticky-note' || hasStickyInit();
   onMounted(() => {
+    if (!isStickyWindow) window.addEventListener(STICKY_WINDOW_COMMAND, handleStickyWindowCommand);
     const utools = (window as Window & { utools?: UtoolsLike }).utools;
     if (!utools) {
       return;
@@ -34,6 +37,7 @@
       applyMainWindowHeight();
     });
   });
+  onUnmounted(() => window.removeEventListener(STICKY_WINDOW_COMMAND, handleStickyWindowCommand));
 </script>
 
 <template>
